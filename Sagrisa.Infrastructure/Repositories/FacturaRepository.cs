@@ -1,3 +1,4 @@
+using Sagrisa.Application.DTOs.Facturas;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
@@ -90,6 +91,11 @@ namespace Sagrisa.Infrastructure.Repositories
             factura.Status = factura.Saldo == 0 ? InvoiceStatus.Paid : InvoiceStatus.Partial;
 
             return Task.FromResult(true);
+        }
+
+        public Task<IReadOnlyCollection<FacturaItemDto>> ObtenerItemsPorFacturaAsync(string numFactura, CancellationToken cancellationToken = default)
+        {
+            return Task.FromResult<IReadOnlyCollection<FacturaItemDto>>(Array.Empty<FacturaItemDto>());
         }
     }
 }

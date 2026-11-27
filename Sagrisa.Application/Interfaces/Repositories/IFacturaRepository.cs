@@ -1,3 +1,4 @@
+using Sagrisa.Application.DTOs.Facturas;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
 
@@ -10,5 +11,6 @@ namespace Sagrisa.Application.Interfaces.Repositories
         Task<Factura?> ObtenerPorNumeroAsync(string numFactura, CancellationToken cancellationToken = default);
         Task<Factura?> ObtenerPorIdAsync(Guid id, CancellationToken cancellationToken = default);
         Task<bool> AplicarPagoAsync(Guid facturaId, decimal monto, CancellationToken cancellationToken = default);
+        Task<IReadOnlyCollection<FacturaItemDto>> ObtenerItemsPorFacturaAsync(string numFactura, CancellationToken cancellationToken = default);
     }
 }

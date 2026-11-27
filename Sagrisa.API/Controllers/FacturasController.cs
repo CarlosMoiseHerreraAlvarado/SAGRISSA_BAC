@@ -34,7 +34,16 @@ public sealed class FacturasController(
         if (factura is null || !await CanAccessCustomer(factura.CodCliente, cancellationToken)) return NotFound(new { success = false, message = "Factura no encontrada." });
         var cliente = await clienteRepository.ObtenerPorCodigoAsync(factura.CodCliente, cancellationToken);
         var pedido = factura.OrderId.HasValue ? await pedidoRepository.ObtenerPorIdAsync(factura.OrderId.Value, cancellationToken) : null;
-        var items = pedido is null ? Array.Empty<object>() : pedido.Detalles.Select(x => (object)new { name = x.NomProducto, quantity = x.Cantidad, price = x.PrecioUnitario }).ToArray();
+        object[] items;
+        if (pedido is not null && pedido.Detalles.Any())
+        {
+            items = pedido.Detalles.Select(x => (object)new { name = x.NomProducto, quantity = x.Cantidad, price = x.PrecioUnitario }).ToArray();
+        }
+        else
+        {
+            var erpItems = await facturaRepository.ObtenerItemsPorFacturaAsync(factura.NumFactura, cancellationToken);
+            items = erpItems.Select(x => (object)new { name = x.NomProducto, quantity = x.Cantidad, price = x.PrecioUnitario }).ToArray();
+        }
         var data = new { id = factura.Id, number = factura.NumFactura, date = factura.FechaEmision.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), total = factura.TotalFactura, balance = factura.Saldo, status = MapStatus(factura), orderNumber = pedido?.NumPedido ?? string.Empty, dueDate = factura.FechaVencimiento.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), customer = new { name = cliente?.NomCliente ?? factura.CodCliente, id = factura.CodCliente }, items, delivery = new { address = pedido?.DireccionEntrega ?? string.Empty, notes = pedido?.Observacion ?? string.Empty } };
         return Ok(new { success = true, message = "Factura obtenida.", data });
     }
@@ -44,8 +53,23 @@ public sealed class FacturasController(
     {
         Factura? factura = Guid.TryParse(id, out var guid) ? await facturaRepository.ObtenerPorIdAsync(guid, cancellationToken) : await facturaRepository.ObtenerPorNumeroAsync(id, cancellationToken);
         if (factura is null || !await CanAccessCustomer(factura.CodCliente, cancellationToken)) return NotFound(new { success = false, message = "Factura no encontrada." });
-        var content = $"SAGRISA - FACTURA {factura.NumFactura}\nCliente: {factura.CodCliente}\nTotal: {factura.TotalFactura:0.00}\nSaldo: {factura.Saldo:0.00}";
-        return File(BuildPdf(content), "application/pdf", $"SAGRISA_factura_{factura.NumFactura}.pdf");
+        var cliente = await clienteRepository.ObtenerPorCodigoAsync(factura.CodCliente, cancellationToken);
+        var erpItems = await facturaRepository.ObtenerItemsPorFacturaAsync(factura.NumFactura, cancellationToken);
+        var sb = new StringBuilder();
+        sb.AppendLine($"SAGRISA - FACTURA {factura.NumFactura}");
+        sb.AppendLine($"Cliente: {cliente?.NomCliente ?? factura.CodCliente} ({factura.CodCliente})");
+        sb.AppendLine($"Emision: {factura.FechaEmision:yyyy-MM-dd} | Vencimiento: {factura.FechaVencimiento:yyyy-MM-dd}");
+        sb.AppendLine($"Total: ${factura.TotalFactura:0.00} | Saldo: ${factura.Saldo:0.00}");
+        sb.AppendLine("----------------------------------------");
+        if (erpItems.Any())
+        {
+            sb.AppendLine("DETALLE DE PRODUCTOS:");
+            foreach (var itm in erpItems)
+            {
+                sb.AppendLine($"- {itm.Cantidad:0.##}x {itm.NomProducto} @ ${itm.PrecioUnitario:0.00} = ${itm.PrecioTotal:0.00}");
+            }
+        }
+        return File(BuildPdf(sb.ToString()), "application/pdf", $"SAGRISA_factura_{factura.NumFactura}.pdf");
     }
 
     private async Task<HashSet<string>?> GetAllowedCustomerCodes(CancellationToken cancellationToken)
@@ -80,7 +104,16 @@ public sealed class FacturasController(
 
     private bool IsPrivileged() => CurrentUserRole is "Admin" or "Director" or "Gerente";
     private bool IsCustomer() => string.Equals(CurrentUserRole, "Cliente", StringComparison.OrdinalIgnoreCase);
-    private static object MapSummary(Factura factura) => new { id = factura.Id, number = factura.NumFactura, date = factura.FechaEmision.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), total = factura.TotalFactura, balance = factura.Saldo, status = MapStatus(factura) };
+    private static object MapSummary(Factura factura) => new { 
+        id = factura.Id, 
+        number = factura.NumFactura, 
+        date = factura.FechaEmision.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), 
+        dueDate = factura.FechaVencimiento.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+        total = factura.TotalFactura, 
+        balance = factura.Saldo, 
+        status = MapStatus(factura),
+        codCliente = factura.CodCliente
+    };
     private static string MapStatus(Factura factura) => factura.Saldo <= 0 || factura.Status == InvoiceStatus.Paid ? "paid" : factura.FechaVencimiento.Date < DateTime.UtcNow.Date ? "overdue" : "pending";
 
     private static byte[] BuildPdf(string text)

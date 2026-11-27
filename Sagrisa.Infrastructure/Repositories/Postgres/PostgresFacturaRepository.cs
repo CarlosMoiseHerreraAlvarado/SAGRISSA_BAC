@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Sagrisa.Application.DTOs.Facturas;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
@@ -65,5 +66,38 @@ public sealed class PostgresFacturaRepository(SagrisaDbContext db) : IFacturaRep
         await db.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return true;
+    }
+
+    public async Task<IReadOnlyCollection<FacturaItemDto>> ObtenerItemsPorFacturaAsync(string numFactura, CancellationToken cancellationToken = default)
+    {
+        var list = new List<FacturaItemDto>();
+        await using var conn = db.Database.GetDbConnection();
+        if (conn.State != System.Data.ConnectionState.Open)
+            await conn.OpenAsync(cancellationToken);
+
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+SELECT Producto, Cantidad, PrecioU, TotalPrecio
+FROM dbo.TSAGFacturasHApp
+WHERE Documento = @doc
+UNION ALL
+SELECT Producto, Cantidad, PrecioU, TotalPrecio
+FROM dbo.TSAGFacturasHApp_GT
+WHERE Documento = @doc;";
+        var p = cmd.CreateParameter();
+        p.ParameterName = "@doc";
+        p.Value = numFactura.Trim();
+        cmd.Parameters.Add(p);
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var nom = reader.IsDBNull(0) ? string.Empty : reader.GetString(0);
+            var qty = reader.IsDBNull(1) ? 0m : Convert.ToDecimal(reader.GetValue(1));
+            var price = reader.IsDBNull(2) ? 0m : Convert.ToDecimal(reader.GetValue(2));
+            var total = reader.IsDBNull(3) ? 0m : Convert.ToDecimal(reader.GetValue(3));
+            list.Add(new FacturaItemDto(nom, qty, price, total));
+        }
+        return list;
     }
 }
