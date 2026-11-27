@@ -101,7 +101,10 @@ namespace Sagrisa.Application.Services
         private async Task<IReadOnlyCollection<Cliente>> ObtenerAlcanceAsync(string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken)
         {
             var clientes = await _clienteRepository.ObtenerTodosAsync(cancellationToken);
-            if (rol is "Admin" or "Director" or "Gerente") return clientes;
+            if (string.Equals(rol, "Admin", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(rol, "Director", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(rol, "Gerente", StringComparison.OrdinalIgnoreCase))
+                return string.IsNullOrWhiteSpace(codVendedor) ? clientes : clientes.Where(x => string.Equals(x.Vendedor, codVendedor, StringComparison.OrdinalIgnoreCase)).ToList();
             if (string.Equals(rol, "Cliente", StringComparison.OrdinalIgnoreCase))
                 return clientes.Where(x => string.Equals(x.Dui, dui, StringComparison.OrdinalIgnoreCase) || (userId.HasValue && x.ProfileId == userId)).ToList();
             if (string.Equals(rol, "Vendedor", StringComparison.OrdinalIgnoreCase))

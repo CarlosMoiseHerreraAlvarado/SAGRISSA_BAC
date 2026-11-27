@@ -7,7 +7,7 @@ using Sagrisa.Domain.Common;
 
 namespace Sagrisa.API.Controllers
 {
-    [Authorize(Roles = "Cliente,Vendedor,Supervisor,Gerente,Director,Admin")]
+    [Authorize(Roles = "Cliente,cliente,Vendedor,vendedor,Supervisor,supervisor,Gerente,gerente,Director,director,Admin,admin")]
     [Route("api/[controller]")]
     public class PedidosController : SagrisaBaseController
     {
@@ -32,8 +32,14 @@ namespace Sagrisa.API.Controllers
             CancellationToken cancellationToken = default)
         {
             var filter = new PaginationFilter(pageNumber, pageSize, query);
+            var effectiveVendedor = (string.Equals(CurrentUserRole, "Admin", StringComparison.OrdinalIgnoreCase) ||
+                                     string.Equals(CurrentUserRole, "Director", StringComparison.OrdinalIgnoreCase) ||
+                                     string.Equals(CurrentUserRole, "Gerente", StringComparison.OrdinalIgnoreCase))
+                ? codVendedor
+                : CurrentUserCodVendedor;
+
             var result = await _pedidoService.ObtenerPaginadoParaUsuarioAsync(
-                filter, CurrentUserRole, CurrentUserDui, CurrentUserId, CurrentUserCodVendedor,
+                filter, CurrentUserRole, CurrentUserDui, CurrentUserId, effectiveVendedor,
                 codCliente, cancellationToken);
 
             return HandleResponse(result);
@@ -55,7 +61,7 @@ namespace Sagrisa.API.Controllers
         /// Registra un nuevo pedido comercial con sus líneas de detalle.
         /// </summary>
         [HttpPost]
-        [Authorize(Roles = "Vendedor,Admin")]
+        [Authorize(Roles = "Vendedor,vendedor,Admin,admin")]
         [ProducesResponseType(typeof(ApiResponse<PedidoDetalladoResponseDto>), StatusCodes.Status200OK)]
         [ProducesResponseType(typeof(ApiResponse<PedidoDetalladoResponseDto>), StatusCodes.Status400BadRequest)]
         public async Task<IActionResult> CrearPedido([FromBody] CrearPedidoDto request, CancellationToken cancellationToken)

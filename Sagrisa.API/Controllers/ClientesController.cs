@@ -31,8 +31,14 @@ namespace Sagrisa.API.Controllers
             CancellationToken cancellationToken = default)
         {
             var filter = new PaginationFilter(pageNumber, pageSize, query);
+            var effectiveVendedor = (string.Equals(CurrentUserRole, "Admin", StringComparison.OrdinalIgnoreCase) ||
+                                     string.Equals(CurrentUserRole, "Director", StringComparison.OrdinalIgnoreCase) ||
+                                     string.Equals(CurrentUserRole, "Gerente", StringComparison.OrdinalIgnoreCase))
+                ? vendedor
+                : CurrentUserCodVendedor;
+
             var result = await _clienteService.ObtenerPaginadoParaUsuarioAsync(
-                filter, CurrentUserRole, CurrentUserDui, CurrentUserId, CurrentUserCodVendedor, cancellationToken);
+                filter, CurrentUserRole, CurrentUserDui, CurrentUserId, effectiveVendedor, cancellationToken);
 
             return HandleResponse(result);
         }

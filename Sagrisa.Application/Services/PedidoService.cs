@@ -73,7 +73,7 @@ public class PedidoService : IPedidoService
             return ApiResponse<PedidoDetalladoResponseDto>.Fail("El vendedor del pedido no coincide con la sesión activa.");
         var vendedor = authenticatedSeller ?? requestedSeller ?? FirstNonEmpty(cliente.Vendedor) ?? "PWA";
         var pedidoId = request.Id.GetValueOrDefault(Guid.NewGuid());
-        var correlativo = $"ORD-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid():N}"[..25];
+        var correlativo = await _pedidoRepository.ObtenerSiguienteCorrelativoAsync(cliente.Ciudad, cancellationToken);
         var detalles = new List<PedidoDetalle>();
         decimal totalCalculado = 0m;
 
@@ -115,7 +115,9 @@ public class PedidoService : IPedidoService
     public async Task<ApiResponse<PagedResult<PedidoEncabezadoDto>>> ObtenerPaginadoParaUsuarioAsync(PaginationFilter filter, string? rol, string? dui, Guid? userId, string? codVendedor, string? codCliente, CancellationToken cancellationToken = default)
     {
         var pedidos = await ObtenerAlcanceAsync(rol, dui, userId, codVendedor, cancellationToken);
-        if (rol is "Admin" or "Director" or "Gerente")
+        if (string.Equals(rol, "Admin", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(rol, "Director", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(rol, "Gerente", StringComparison.OrdinalIgnoreCase))
         {
             if (!string.IsNullOrWhiteSpace(codVendedor))
                 pedidos = pedidos.Where(x => string.Equals(x.CodVendedor, codVendedor.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
@@ -158,7 +160,9 @@ public class PedidoService : IPedidoService
     private async Task<IReadOnlyCollection<Pedido>> ObtenerAlcanceAsync(string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken)
     {
         var pedidos = await _pedidoRepository.ObtenerTodosAsync(cancellationToken);
-        if (rol is "Admin" or "Director" or "Gerente") return pedidos;
+        if (string.Equals(rol, "Admin", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(rol, "Director", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(rol, "Gerente", StringComparison.OrdinalIgnoreCase)) return pedidos;
         if (string.Equals(rol, "Cliente", StringComparison.OrdinalIgnoreCase))
         {
             var cliente = (await _clienteRepository.ObtenerTodosAsync(cancellationToken))

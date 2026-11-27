@@ -41,6 +41,21 @@ namespace Sagrisa.Infrastructure
 
                 RegisterPostgresRepositories(services);
             }
+            else if (string.Equals(databaseProvider, "SqlServer", StringComparison.OrdinalIgnoreCase))
+            {
+                var connectionString = configuration.GetConnectionString("SqlServer");
+                if (string.IsNullOrWhiteSpace(connectionString))
+                {
+                    throw new InvalidOperationException(
+                        "Falta ConnectionStrings:SqlServer. Configure la cadena de conexión local en appsettings.Development.json.");
+                }
+
+                services.AddDbContext<SagrisaDbContext>(options =>
+                    options.UseSqlServer(connectionString, sql =>
+                        sql.EnableRetryOnFailure(3, TimeSpan.FromSeconds(5), null)));
+
+                RegisterPostgresRepositories(services);
+            }
             else
             {
                 throw new InvalidOperationException(

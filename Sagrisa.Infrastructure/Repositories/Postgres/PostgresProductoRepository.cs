@@ -15,8 +15,19 @@ public sealed class PostgresProductoRepository(SagrisaDbContext db) : IProductoR
     public async Task<PagedResult<Producto>> ObtenerPaginadoAsync(int pageNumber, int pageSize, string? familia, bool? soloActivos, string? query, CancellationToken cancellationToken = default)
     {
         var source = ObtenerQuery();
-        if (!string.IsNullOrWhiteSpace(familia))
-            source = source.Where(x => x.Familia == familia.Trim());
+        if (!string.IsNullOrWhiteSpace(familia) && !string.Equals(familia, "Todos", StringComparison.OrdinalIgnoreCase))
+        {
+            var fam = familia.Trim();
+            source = source.Where(x => 
+                x.Familia == fam || 
+                x.Division == fam ||
+                (fam.StartsWith("Agri", StringComparison.OrdinalIgnoreCase) && (x.Familia.Contains("Agri") || x.Division == "A")) ||
+                (fam.StartsWith("Vet", StringComparison.OrdinalIgnoreCase) && (x.Familia.Contains("Vet") || x.Division == "V")) ||
+                (fam.StartsWith("Ind", StringComparison.OrdinalIgnoreCase) && (x.Familia.Contains("Ind") || x.Division == "I")) ||
+                (fam.StartsWith("Proy", StringComparison.OrdinalIgnoreCase) && (x.Familia.Contains("Proy") || x.Division == "P")) ||
+                (fam.StartsWith("Tall", StringComparison.OrdinalIgnoreCase) && (x.Familia.Contains("Tall") || x.Division == "T"))
+            );
+        }
         if (soloActivos == true)
             source = source.Where(x => x.Activo);
 

@@ -32,7 +32,8 @@ namespace Sagrisa.Application.Services
             var cleanDui = request.Dui.Trim();
             var cleanPin = request.Pin.Trim();
 
-            var usuario = await _usuarioRepository.ObtenerPorDuiAsync(cleanDui, cancellationToken);
+            var usuario = await _usuarioRepository.ObtenerPorDuiAsync(cleanDui, cancellationToken)
+                       ?? await _usuarioRepository.ObtenerPorCodVendedorAsync(cleanDui, cancellationToken);
             if (usuario is null || !usuario.IsActive)
             {
                 return ApiResponse<LoginResponse>.Fail("DUI o PIN incorrectos.");

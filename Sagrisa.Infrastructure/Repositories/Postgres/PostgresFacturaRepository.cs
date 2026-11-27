@@ -42,9 +42,17 @@ public sealed class PostgresFacturaRepository(SagrisaDbContext db) : IFacturaRep
     public async Task<bool> AplicarPagoAsync(Guid facturaId, decimal monto, CancellationToken cancellationToken = default)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var factura = await db.Facturas
-            .FromSqlInterpolated($"select * from sagrisa.facturas where id = {facturaId} for update")
-            .SingleOrDefaultAsync(cancellationToken);
+        Factura? factura;
+        if (db.Database.IsSqlServer())
+        {
+            factura = await db.Facturas.FirstOrDefaultAsync(x => x.Id == facturaId, cancellationToken);
+        }
+        else
+        {
+            factura = await db.Facturas
+                .FromSqlInterpolated($"select * from sagrisa.facturas where id = {facturaId} for update")
+                .SingleOrDefaultAsync(cancellationToken);
+        }
 
         if (factura is null)
         {

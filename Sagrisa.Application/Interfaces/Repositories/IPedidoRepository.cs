@@ -10,6 +10,7 @@ namespace Sagrisa.Application.Interfaces.Repositories
         Task<Pedido?> ObtenerPorNumeroAsync(string numero, CancellationToken cancellationToken = default);
         Task<Pedido?> ObtenerPorIdAsync(Guid id, CancellationToken cancellationToken = default);
         Task<Pedido> CrearAsync(Pedido pedido, CancellationToken cancellationToken = default);
+        Task<string> ObtenerSiguienteCorrelativoAsync(string? pais = null, CancellationToken cancellationToken = default);
         Task<bool> ActualizarEstadoAsync(string numero, string estatus, string? numFactura, CancellationToken cancellationToken = default);
     }
 }

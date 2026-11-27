@@ -47,6 +47,9 @@ namespace Sagrisa.Infrastructure.Security
             var tokenHandler = new JwtSecurityTokenHandler();
             var key = Encoding.UTF8.GetBytes(_jwtSettings.SecretKey);
 
+            var rawRole = string.IsNullOrWhiteSpace(usuario.Rol) ? "Vendedor" : usuario.Rol.Trim();
+            var titleRole = char.ToUpperInvariant(rawRole[0]) + rawRole[1..].ToLowerInvariant();
+
             var claims = new List<Claim>
             {
                 new(JwtRegisteredClaimNames.Sub, usuario.Id.ToString()),
@@ -54,8 +57,10 @@ namespace Sagrisa.Infrastructure.Security
                 new(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString()),
                 new("dui", usuario.Dui),
                 new("name", usuario.Nombre),
-                new("role", usuario.Rol),
-                new(ClaimTypes.Role, usuario.Rol),
+                new("role", titleRole),
+                new(ClaimTypes.Role, titleRole),
+                new("role", rawRole.ToLowerInvariant()),
+                new(ClaimTypes.Role, rawRole.ToLowerInvariant()),
                 new("codVendedor", usuario.CodVendedor ?? string.Empty),
                 new("email", usuario.Email ?? string.Empty),
                 new("division", usuario.Division ?? string.Empty),

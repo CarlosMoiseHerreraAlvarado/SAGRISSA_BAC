@@ -60,9 +60,17 @@ public sealed class PostgresCobroRepository(SagrisaDbContext db) : ICobroReposit
     public async Task<Cobro?> AplicarAsync(Guid id, CancellationToken cancellationToken = default)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var cobro = await db.Cobros
-            .FromSqlInterpolated($"select * from sagrisa.cobros where id = {id} for update")
-            .SingleOrDefaultAsync(cancellationToken);
+        Cobro? cobro;
+        if (db.Database.IsSqlServer())
+        {
+            cobro = await db.Cobros.FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
+        }
+        else
+        {
+            cobro = await db.Cobros
+                .FromSqlInterpolated($"select * from sagrisa.cobros where id = {id} for update")
+                .SingleOrDefaultAsync(cancellationToken);
+        }
         if (cobro is null) return null;
         if (cobro.Status == PaymentStatus.Applied)
         {
@@ -70,9 +78,17 @@ public sealed class PostgresCobroRepository(SagrisaDbContext db) : ICobroReposit
             return cobro;
         }
 
-        var factura = await db.Facturas
-            .FromSqlInterpolated($"select * from sagrisa.facturas where id = {cobro.FacturaId} for update")
-            .SingleOrDefaultAsync(cancellationToken);
+        Factura? factura;
+        if (db.Database.IsSqlServer())
+        {
+            factura = await db.Facturas.FirstOrDefaultAsync(x => x.Id == cobro.FacturaId, cancellationToken);
+        }
+        else
+        {
+            factura = await db.Facturas
+                .FromSqlInterpolated($"select * from sagrisa.facturas where id = {cobro.FacturaId} for update")
+                .SingleOrDefaultAsync(cancellationToken);
+        }
         if (factura is null || cobro.Monto <= 0 || cobro.Monto > factura.Saldo) return null;
 
         factura.Saldo -= cobro.Monto;

@@ -181,6 +181,12 @@ namespace Sagrisa.Infrastructure.Repositories
             return Task.FromResult(pedido);
         }
 
+        public Task<string> ObtenerSiguienteCorrelativoAsync(string? pais = null, CancellationToken cancellationToken = default)
+        {
+            var next = (_pedidos.Count + 230075).ToString();
+            return Task.FromResult(next);
+        }
+
         public Task<bool> ActualizarEstadoAsync(string numero, string estatus, string? numFactura, CancellationToken cancellationToken = default)
         {
             var pedido = _pedidos.FirstOrDefault(p => string.Equals(p.NumPedido, numero.Trim(), StringComparison.OrdinalIgnoreCase));

@@ -11,7 +11,7 @@ namespace Sagrisa.Application.DTOs.Common
         public PaginationFilter(int pageNumber, int pageSize, string? query = null)
         {
             PageNumber = pageNumber < 1 ? 1 : pageNumber;
-            PageSize = pageSize > 100 ? 100 : (pageSize < 1 ? 20 : pageSize);
+            PageSize = pageSize > 1000 ? 1000 : (pageSize < 1 ? 20 : pageSize);
             Query = query;
         }
     }

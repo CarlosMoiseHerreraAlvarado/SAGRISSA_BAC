@@ -25,7 +25,14 @@ public sealed class SagrisaDbContext : DbContext
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
-        modelBuilder.HasDefaultSchema("sagrisa");
+        if (Database.IsSqlServer())
+        {
+            modelBuilder.HasDefaultSchema("dbo");
+        }
+        else
+        {
+            modelBuilder.HasDefaultSchema("sagrisa");
+        }
         ConfigureUsuario(modelBuilder.Entity<Usuario>());
         ConfigureCliente(modelBuilder.Entity<Cliente>());
         ConfigureProducto(modelBuilder.Entity<Producto>());
@@ -35,9 +42,11 @@ public sealed class SagrisaDbContext : DbContext
         ConfigureCobro(modelBuilder.Entity<Cobro>());
         ConfigureAprobacion(modelBuilder.Entity<Aprobacion>());
         ConfigureMetaComercial(modelBuilder.Entity<MetaComercial>());
+        ConfigureAuditEvent(modelBuilder.Entity<AuditEvent>());
+        ConfigureWebhookEvent(modelBuilder.Entity<WebhookEvent>());
     }
 
-    private static void ConfigureUsuario(EntityTypeBuilder<Usuario> entity)
+    private void ConfigureUsuario(EntityTypeBuilder<Usuario> entity)
     {
         entity.ToTable("usuarios");
         entity.HasKey(x => x.Id);
@@ -60,10 +69,10 @@ public sealed class SagrisaDbContext : DbContext
         entity.Property(x => x.IsOfflineCapable).HasColumnName("is_offline_capable");
         entity.Property(x => x.CreatedAt).HasColumnName("created_at");
         entity.Property(x => x.UpdatedAt).HasColumnName("updated_at");
-        entity.Ignore(x => x.Pin);
+        entity.Property(x => x.Pin).HasColumnName("pin");
         entity.Ignore(x => x.Token);
         entity.HasIndex(x => x.Dui).IsUnique();
-        entity.HasIndex(x => x.CodVendedor).IsUnique().HasFilter("cod_vendedor IS NOT NULL");
+        entity.HasIndex(x => x.CodVendedor).IsUnique().HasFilter(Database.IsSqlServer() ? "[cod_vendedor] IS NOT NULL" : "cod_vendedor IS NOT NULL");
     }
 
     private static void ConfigureCliente(EntityTypeBuilder<Cliente> entity)
@@ -256,7 +265,7 @@ public sealed class SagrisaDbContext : DbContext
         entity.Property(x => x.CreatedAt).HasColumnName("created_at");
     }
 
-    private static void ConfigureAuditEvent(EntityTypeBuilder<AuditEvent> entity)
+    private void ConfigureAuditEvent(EntityTypeBuilder<AuditEvent> entity)
     {
         entity.ToTable("audit_events");
         entity.HasKey(x => x.Id);
@@ -265,16 +274,27 @@ public sealed class SagrisaDbContext : DbContext
         entity.Property(x => x.Action).HasColumnName("action").IsRequired();
         entity.Property(x => x.EntityType).HasColumnName("entity_type").IsRequired();
         entity.Property(x => x.EntityId).HasColumnName("entity_id");
-        entity.Property(x => x.BeforeData).HasColumnName("before_data").HasColumnType("jsonb");
-        entity.Property(x => x.AfterData).HasColumnName("after_data").HasColumnType("jsonb");
-        entity.Property(x => x.IpAddress).HasColumnName("ip_address").HasColumnType("inet").HasConversion(
-            value => value == null ? null : value.ToString(),
-            value => string.IsNullOrWhiteSpace(value) ? null : System.Net.IPAddress.Parse(value));
+        if (Database.IsSqlServer())
+        {
+            entity.Property(x => x.BeforeData).HasColumnName("before_data").HasColumnType("nvarchar(max)");
+            entity.Property(x => x.AfterData).HasColumnName("after_data").HasColumnType("nvarchar(max)");
+            entity.Property(x => x.IpAddress).HasColumnName("ip_address").HasColumnType("nvarchar(48)").HasConversion(
+                value => value == null ? null : value.ToString(),
+                value => string.IsNullOrWhiteSpace(value) ? null : System.Net.IPAddress.Parse(value));
+        }
+        else
+        {
+            entity.Property(x => x.BeforeData).HasColumnName("before_data").HasColumnType("jsonb");
+            entity.Property(x => x.AfterData).HasColumnName("after_data").HasColumnType("jsonb");
+            entity.Property(x => x.IpAddress).HasColumnName("ip_address").HasColumnType("inet").HasConversion(
+                value => value == null ? null : value.ToString(),
+                value => string.IsNullOrWhiteSpace(value) ? null : System.Net.IPAddress.Parse(value));
+        }
         entity.Property(x => x.UserAgent).HasColumnName("user_agent");
         entity.Property(x => x.CreatedAt).HasColumnName("created_at");
     }
 
-    private static void ConfigureWebhookEvent(EntityTypeBuilder<WebhookEvent> entity)
+    private void ConfigureWebhookEvent(EntityTypeBuilder<WebhookEvent> entity)
     {
         entity.ToTable("webhook_events");
         entity.HasKey(x => x.Id);
@@ -282,7 +302,14 @@ public sealed class SagrisaDbContext : DbContext
         entity.Property(x => x.Source).HasColumnName("source").IsRequired();
         entity.Property(x => x.EventKey).HasColumnName("event_key").IsRequired();
         entity.Property(x => x.EventType).HasColumnName("event_type").IsRequired();
-        entity.Property(x => x.Payload).HasColumnName("payload").HasColumnType("jsonb").IsRequired();
+        if (Database.IsSqlServer())
+        {
+            entity.Property(x => x.Payload).HasColumnName("payload").HasColumnType("nvarchar(max)").IsRequired();
+        }
+        else
+        {
+            entity.Property(x => x.Payload).HasColumnName("payload").HasColumnType("jsonb").IsRequired();
+        }
         entity.Property(x => x.Status).HasColumnName("status").IsRequired();
         entity.Property(x => x.Attempts).HasColumnName("attempts");
         entity.Property(x => x.ReceivedAt).HasColumnName("received_at");
