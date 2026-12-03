@@ -38,7 +38,7 @@ namespace Sagrisa.API.Controllers
                 : CurrentUserCodVendedor;
 
             var result = await _clienteService.ObtenerPaginadoParaUsuarioAsync(
-                filter, CurrentUserRole, CurrentUserDui, CurrentUserId, effectiveVendedor, cancellationToken);
+                filter, CurrentUserRole, CurrentUserDui, CurrentUserId, effectiveVendedor, cancellationToken, CurrentUserDivision);
 
             return HandleResponse(result);
         }
@@ -51,7 +51,7 @@ namespace Sagrisa.API.Controllers
         [ProducesResponseType(StatusCodes.Status404NotFound)]
         public async Task<IActionResult> ObtenerPorCodigo(string codigo, CancellationToken cancellationToken)
         {
-            var result = await _clienteService.ObtenerPorCodigoParaUsuarioAsync(codigo, CurrentUserRole, CurrentUserDui, CurrentUserId, CurrentUserCodVendedor, cancellationToken);
+            var result = await _clienteService.ObtenerPorCodigoParaUsuarioAsync(codigo, CurrentUserRole, CurrentUserDui, CurrentUserId, CurrentUserCodVendedor, cancellationToken, CurrentUserDivision);
             return HandleResponse(result);
         }
     }

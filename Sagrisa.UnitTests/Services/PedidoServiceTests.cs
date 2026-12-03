@@ -242,5 +242,103 @@ namespace Sagrisa.UnitTests.Services
                     It.IsAny<CancellationToken>()),
                 Times.Once);
         }
+
+        [Fact]
+        public async Task CrearPedidoAsync_VendedorConClienteDeOtroVendedor_RetornaFail()
+        {
+            var clienteAjeno = new Cliente
+            {
+                CodCliente = "SVC1931",
+                NomCliente = "CLIENTE AJENO",
+                Vendedor = "SVCRAMI",
+                HOLD = 0,
+                INACTIVE = 0
+            };
+
+            _clienteRepoMock
+                .Setup(r => r.ObtenerPorCodigoAsync("SVC1931", It.IsAny<CancellationToken>()))
+                .ReturnsAsync(clienteAjeno);
+
+            var request = new CrearPedidoDto
+            {
+                CodCliente = "SVC1931",
+                Detalles = [new CrearPedidoDetalleDto { CodProducto = "SKU-1", Cantidad = 1 }]
+            };
+
+            var result = await _pedidoService.CrearPedidoAsync(request, "SVAARTEAGA", CancellationToken.None, "Vendedor");
+
+            Assert.False(result.Success);
+            Assert.Contains("no pertenece a tu cartera", result.Message, StringComparison.OrdinalIgnoreCase);
+            _pedidoRepoMock.Verify(r => r.CrearAsync(It.IsAny<Pedido>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+
+        [Fact]
+        public async Task CrearPedidoAsync_VendedorConClienteSinVendedorAsignado_RetornaFail()
+        {
+            var clienteSinVendedor = new Cliente
+            {
+                CodCliente = "SVC0001",
+                NomCliente = "CLIENTE SIN VENDEDOR",
+                Vendedor = null,
+                HOLD = 0,
+                INACTIVE = 0
+            };
+
+            _clienteRepoMock
+                .Setup(r => r.ObtenerPorCodigoAsync("SVC0001", It.IsAny<CancellationToken>()))
+                .ReturnsAsync(clienteSinVendedor);
+
+            var request = new CrearPedidoDto
+            {
+                CodCliente = "SVC0001",
+                Detalles = [new CrearPedidoDetalleDto { CodProducto = "SKU-1", Cantidad = 1 }]
+            };
+
+            var result = await _pedidoService.CrearPedidoAsync(request, "SVAARTEAGA", CancellationToken.None, "Vendedor");
+
+            Assert.False(result.Success);
+            Assert.Contains("no pertenece a tu cartera", result.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public async Task CrearPedidoAsync_VendedorConClientePropio_RetornaOk()
+        {
+            var clientePropio = new Cliente
+            {
+                CodCliente = "SVC7320",
+                NomCliente = "CLIENTE PROPIO",
+                Ciudad = "SAN SALVADOR",
+                Vendedor = "SVAARTEAGA",
+                HOLD = 0,
+                INACTIVE = 0
+            };
+            var producto = new Producto
+            {
+                Id = Guid.NewGuid(),
+                Codigo = "SKU-100",
+                Nombre = "Fertilizante",
+                Activo = true,
+                Stock = 50,
+                Precio = 20.00m,
+                Bodega = "CENTRAL"
+            };
+
+            _clienteRepoMock.Setup(r => r.ObtenerPorCodigoAsync("SVC7320", It.IsAny<CancellationToken>())).ReturnsAsync(clientePropio);
+            _productoRepoMock.Setup(r => r.ObtenerPorCodigoAsync("SKU-100", It.IsAny<CancellationToken>())).ReturnsAsync(producto);
+            _pedidoRepoMock.Setup(r => r.ObtenerSiguienteCorrelativoAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync("114200");
+            _pedidoRepoMock.Setup(r => r.CrearAsync(It.IsAny<Pedido>(), It.IsAny<CancellationToken>())).ReturnsAsync((Pedido p, CancellationToken _) => p);
+
+            var request = new CrearPedidoDto
+            {
+                CodCliente = "SVC7320",
+                Detalles = [new CrearPedidoDetalleDto { CodProducto = "SKU-100", Cantidad = 2, PrecioUnitario = 20.00m }]
+            };
+
+            var result = await _pedidoService.CrearPedidoAsync(request, "SVAARTEAGA", CancellationToken.None, "Vendedor");
+
+            Assert.True(result.Success);
+            Assert.NotNull(result.Data);
+            Assert.Equal("SVC7320", result.Data!.Encabezado.CodCliente);
+        }
     }
 }

@@ -19,9 +19,9 @@ public sealed class AccountsController(
     [HttpGet]
     public async Task<IActionResult> ObtenerResumen([FromQuery] string? codCliente = null, CancellationToken cancellationToken = default)
     {
-        var scope = await ResolveCustomerScope(codCliente, cancellationToken);
-        if (scope is null) return Forbid();
-        var data = await BuildSummary(scope, cancellationToken);
+        var scope = await ResolveAccountScope(codCliente, cancellationToken);
+        if (!scope.Allowed) return Forbid();
+        var data = await BuildSummary(scope.CustomerCodes, scope.SingleCustomerCode, cancellationToken);
         return Ok(new { success = true, message = "Estado de cuenta obtenido.", data });
     }
 
@@ -31,9 +31,20 @@ public sealed class AccountsController(
     [HttpGet("overdue-invoices")]
     public async Task<IActionResult> ObtenerVencidas([FromQuery] string? codCliente = null, CancellationToken cancellationToken = default)
     {
-        var scope = await ResolveCustomerScope(codCliente, cancellationToken);
-        if (scope is null) return Forbid();
-        var facturas = (await facturaRepository.ObtenerPaginadoAsync(1, 500, scope, cancellationToken)).Items;
+        var scope = await ResolveAccountScope(codCliente, cancellationToken);
+        if (!scope.Allowed) return Forbid();
+        IReadOnlyCollection<Sagrisa.Domain.Entities.Factura> facturas;
+        if (!string.IsNullOrWhiteSpace(scope.SingleCustomerCode))
+        {
+            facturas = (await facturaRepository.ObtenerPaginadoAsync(1, 500, scope.SingleCustomerCode, cancellationToken)).Items;
+        }
+        else
+        {
+            var all = (await facturaRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
+            facturas = scope.CustomerCodes is null
+                ? all
+                : all.Where(x => scope.CustomerCodes.Contains(x.CodCliente)).ToList();
+        }
         var today = DateTime.UtcNow.Date;
         var data = facturas.Where(x => x.Saldo > 0 && x.FechaVencimiento.Date < today).Select(x => { var days = (today - x.FechaVencimiento.Date).Days; return new { id = x.Id, number = x.NumFactura, customerName = x.CodCliente, amount = x.Saldo, daysOverdue = days, status = days > 60 ? "critical" : "warning" }; }).ToList();
         return Ok(new { success = true, message = "Facturas vencidas obtenidas.", data });
@@ -50,52 +61,77 @@ public sealed class AccountsController(
     [HttpGet("statement/pdf")]
     public async Task<IActionResult> DescargarEstadoCuenta([FromQuery] string? codCliente = null, CancellationToken cancellationToken = default)
     {
-        var scope = await ResolveCustomerScope(codCliente, cancellationToken);
-        if (scope is null) return Forbid();
-        var data = await BuildSummary(scope, cancellationToken);
-        var content = $"SAGRISA - ESTADO DE CUENTA\nCliente: {scope}\nTotal adeudado: {data.TotalDebt:0.00}\nFacturas pendientes: {data.PendingInvoices}";
+        var scope = await ResolveAccountScope(codCliente, cancellationToken);
+        if (!scope.Allowed) return Forbid();
+        var data = await BuildSummary(scope.CustomerCodes, scope.SingleCustomerCode, cancellationToken);
+        var label = scope.SingleCustomerCode ?? (string.Equals(CurrentUserRole, "Vendedor", StringComparison.OrdinalIgnoreCase) ? $"Cartera Vendedor {CurrentUserCodVendedor}" : "Cartera Consolidada");
+        var content = $"SAGRISA - ESTADO DE CUENTA\nCliente: {label}\nTotal adeudado: {data.TotalDebt:0.00}\nFacturas pendientes: {data.PendingInvoices}";
         return File(BuildPdf(content), "application/pdf", "SAGRISA_estado_de_cuenta.pdf");
     }
 
-    private async Task<string?> ResolveCustomerScope(string? requested, CancellationToken cancellationToken)
+    private async Task<(bool Allowed, HashSet<string>? CustomerCodes, string? SingleCustomerCode)> ResolveAccountScope(string? requested, CancellationToken cancellationToken)
     {
-        var customers = await clienteRepository.ObtenerTodosAsync(cancellationToken);
+        var customers = (await clienteRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
         if (string.Equals(CurrentUserRole, "Cliente", StringComparison.OrdinalIgnoreCase))
         {
             var own = customers.FirstOrDefault(x => string.Equals(x.Dui, CurrentUserDui, StringComparison.OrdinalIgnoreCase) || (CurrentUserId.HasValue && x.ProfileId == CurrentUserId));
-            return own?.CodCliente;
+            return own is null ? (false, null, null) : (true, [own.CodCliente], own.CodCliente);
         }
         if (!string.IsNullOrWhiteSpace(requested))
         {
-            if (IsPrivileged()) return requested.Trim();
+            var trimmed = requested.Trim();
+            if (IsGlobalPrivileged()) return (true, [trimmed], trimmed);
             var allowed = await AllowedCustomerCodes(customers, cancellationToken);
-            return allowed.Contains(requested.Trim()) ? requested.Trim() : null;
+            return allowed.Contains(trimmed) ? (true, [trimmed], trimmed) : (false, null, null);
         }
-        return IsPrivileged() ? null : null;
+        if (IsGlobalPrivileged()) return (true, null, null);
+        var scoped = await AllowedCustomerCodes(customers, cancellationToken);
+        return (true, scoped, null);
     }
 
     private async Task<HashSet<string>> AllowedCustomerCodes(IReadOnlyCollection<Sagrisa.Domain.Entities.Cliente> customers, CancellationToken cancellationToken)
     {
-        if (string.Equals(CurrentUserRole, "Vendedor", StringComparison.OrdinalIgnoreCase)) return customers.Where(x => x.Vendedor == CurrentUserCodVendedor).Select(x => x.CodCliente).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var users = await usuarioRepository.ObtenerTodosAsync(cancellationToken);
-        var sellers = users.Where(x => string.Equals(x.SupervisadoPor, CurrentUserDui, StringComparison.OrdinalIgnoreCase) || string.Equals(x.GerenciadoPor, CurrentUserDui, StringComparison.OrdinalIgnoreCase)).Select(x => x.CodVendedor).Where(x => !string.IsNullOrWhiteSpace(x)).Cast<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var sellers = await GetScopedSellerCodesAsync(usuarioRepository, cancellationToken);
         return customers.Where(x => x.Vendedor is not null && sellers.Contains(x.Vendedor)).Select(x => x.CodCliente).ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
 
-    private async Task<AccountSummary> BuildSummary(string? codCliente, CancellationToken cancellationToken)
+    private async Task<AccountSummary> BuildSummary(HashSet<string>? customerCodes, string? singleCustomerCode, CancellationToken cancellationToken)
     {
-        var facturas = (await facturaRepository.ObtenerPaginadoAsync(1, 500, codCliente, cancellationToken)).Items;
-        var pedidos = (await pedidoRepository.ObtenerPaginadoAsync(1, 500, null, codCliente, cancellationToken)).Items;
-        var cliente = string.IsNullOrWhiteSpace(codCliente) ? null : await clienteRepository.ObtenerPorCodigoAsync(codCliente, cancellationToken);
-        var pagos = (await cobroRepository.ObtenerPaginadoAsync(1, 500, codCliente, null, cancellationToken)).Items.Where(x => x.Status == PaymentStatus.Applied).OrderByDescending(x => x.CreatedAt).ToList();
+        IReadOnlyCollection<Sagrisa.Domain.Entities.Factura> facturas;
+        IReadOnlyCollection<Sagrisa.Domain.Entities.Pedido> pedidos;
+        IReadOnlyCollection<Sagrisa.Domain.Entities.Cobro> pagos;
+        decimal creditLine;
+
+        if (!string.IsNullOrWhiteSpace(singleCustomerCode))
+        {
+            facturas = (await facturaRepository.ObtenerPaginadoAsync(1, 500, singleCustomerCode, cancellationToken)).Items;
+            pedidos = (await pedidoRepository.ObtenerPaginadoAsync(1, 500, null, singleCustomerCode, cancellationToken)).Items;
+            var cliente = await clienteRepository.ObtenerPorCodigoAsync(singleCustomerCode, cancellationToken);
+            creditLine = cliente?.MontoCredito ?? 0;
+            pagos = (await cobroRepository.ObtenerPaginadoAsync(1, 500, singleCustomerCode, null, cancellationToken)).Items.Where(x => x.Status == PaymentStatus.Applied).OrderByDescending(x => x.CreatedAt).ToList();
+        }
+        else if (customerCodes is not null)
+        {
+            facturas = ((await facturaRepository.ObtenerTodosAsync(cancellationToken)) ?? []).Where(x => customerCodes.Contains(x.CodCliente)).ToList();
+            pedidos = ((await pedidoRepository.ObtenerTodosAsync(cancellationToken)) ?? []).Where(x => customerCodes.Contains(x.CodCliente)).ToList();
+            creditLine = ((await clienteRepository.ObtenerTodosAsync(cancellationToken)) ?? []).Where(x => customerCodes.Contains(x.CodCliente)).Sum(x => x.MontoCredito);
+            pagos = ((await cobroRepository.ObtenerTodosAsync(cancellationToken)) ?? []).Where(x => customerCodes.Contains(x.CodCliente) && x.Status == PaymentStatus.Applied).OrderByDescending(x => x.CreatedAt).ToList();
+        }
+        else
+        {
+            facturas = (await facturaRepository.ObtenerPaginadoAsync(1, 500, null, cancellationToken)).Items;
+            pedidos = (await pedidoRepository.ObtenerPaginadoAsync(1, 500, null, null, cancellationToken)).Items;
+            creditLine = 0;
+            pagos = (await cobroRepository.ObtenerPaginadoAsync(1, 500, null, null, cancellationToken)).Items.Where(x => x.Status == PaymentStatus.Applied).OrderByDescending(x => x.CreatedAt).ToList();
+        }
+
         var today = DateTime.UtcNow.Date;
         var overdue = facturas.Where(x => x.Saldo > 0 && x.FechaVencimiento.Date < today).ToList();
         var aging = new[] { new AgingItem("Actual", facturas.Where(x => x.Saldo > 0 && x.FechaVencimiento.Date >= today).Sum(x => x.Saldo)), new AgingItem("1-30 días", overdue.Where(x => (today - x.FechaVencimiento.Date).Days <= 30).Sum(x => x.Saldo)), new AgingItem("31-60 días", overdue.Where(x => { var d = (today - x.FechaVencimiento.Date).Days; return d > 30 && d <= 60; }).Sum(x => x.Saldo)), new AgingItem("+60 días", overdue.Where(x => (today - x.FechaVencimiento.Date).Days > 60).Sum(x => x.Saldo)) };
         var totalDebt = facturas.Sum(x => Math.Max(0, x.Saldo));
-        return new AccountSummary(totalDebt, Math.Max(0, (cliente?.MontoCredito ?? 0) - totalDebt), facturas.Count(x => x.Saldo > 0), pedidos.Count(x => !string.Equals(x.Estatus, "Entregado", StringComparison.OrdinalIgnoreCase)), 0, 0, pagos.FirstOrDefault()?.Monto ?? 0, pagos.FirstOrDefault()?.CreatedAt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? string.Empty, cliente?.MontoCredito ?? 0, aging);
+        return new AccountSummary(totalDebt, Math.Max(0, creditLine - totalDebt), facturas.Count(x => x.Saldo > 0), pedidos.Count(x => !string.Equals(x.Estatus, "Entregado", StringComparison.OrdinalIgnoreCase)), 0, 0, pagos.FirstOrDefault()?.Monto ?? 0, pagos.FirstOrDefault()?.CreatedAt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? string.Empty, creditLine, aging);
     }
 
-    private bool IsPrivileged() => CurrentUserRole is "Admin" or "Director" or "Gerente";
     private static byte[] BuildPdf(string text)
     {
         var escaped = text.Replace("\\", "\\\\").Replace("(", "\\(").Replace(")", "\\)").Replace("\n", ") Tj T* (");

@@ -72,38 +72,14 @@ public sealed class FacturasController(
         return File(BuildPdf(sb.ToString()), "application/pdf", $"SAGRISA_factura_{factura.NumFactura}.pdf");
     }
 
-    private async Task<HashSet<string>?> GetAllowedCustomerCodes(CancellationToken cancellationToken)
-    {
-        if (IsPrivileged()) return null;
-        var customers = await clienteRepository.ObtenerTodosAsync(cancellationToken);
-        if (IsCustomer())
-        {
-            var own = customers.FirstOrDefault(x => string.Equals(x.Dui, CurrentUserDui, StringComparison.OrdinalIgnoreCase) || (CurrentUserId.HasValue && x.ProfileId == CurrentUserId));
-            return own is null ? [] : [own.CodCliente];
-        }
-        var sellers = await GetAllowedSellerCodes(cancellationToken);
-        return customers.Where(x => x.Vendedor is not null && sellers.Contains(x.Vendedor)).Select(x => x.CodCliente).ToHashSet(StringComparer.OrdinalIgnoreCase);
-    }
+    private Task<HashSet<string>?> GetAllowedCustomerCodes(CancellationToken cancellationToken) =>
+        GetScopedCustomerCodesAsync(clienteRepository, usuarioRepository, cancellationToken);
 
     private async Task<bool> CanAccessCustomer(string code, CancellationToken cancellationToken)
     {
         var allowed = await GetAllowedCustomerCodes(cancellationToken);
         return allowed is null || allowed.Contains(code);
     }
-
-    private async Task<HashSet<string>> GetAllowedSellerCodes(CancellationToken cancellationToken)
-    {
-        if (string.Equals(CurrentUserRole, "Vendedor", StringComparison.OrdinalIgnoreCase)) return [CurrentUserCodVendedor ?? string.Empty];
-        if (string.Equals(CurrentUserRole, "Supervisor", StringComparison.OrdinalIgnoreCase))
-        {
-            var users = await usuarioRepository.ObtenerTodosAsync(cancellationToken);
-            return users.Where(x => string.Equals(x.SupervisadoPor, CurrentUserDui, StringComparison.OrdinalIgnoreCase) || string.Equals(x.GerenciadoPor, CurrentUserDui, StringComparison.OrdinalIgnoreCase)).Select(x => x.CodVendedor).Where(x => !string.IsNullOrWhiteSpace(x)).Cast<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
-        }
-        return [];
-    }
-
-    private bool IsPrivileged() => CurrentUserRole is "Admin" or "Director" or "Gerente";
-    private bool IsCustomer() => string.Equals(CurrentUserRole, "Cliente", StringComparison.OrdinalIgnoreCase);
     private static object MapSummary(Factura factura) => new { 
         id = factura.Id, 
         number = factura.NumFactura, 

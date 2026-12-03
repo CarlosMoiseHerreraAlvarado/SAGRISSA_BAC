@@ -21,7 +21,7 @@ public sealed class CobrosController(
         var items = (await cobroRepository.ObtenerTodosAsync(cancellationToken)).Where(x => allowed is null || allowed.Contains(x.CodCliente));
         if (!string.IsNullOrWhiteSpace(codCliente)) items = items.Where(x => x.CodCliente.Equals(codCliente.Trim(), StringComparison.OrdinalIgnoreCase));
         if (!string.IsNullOrWhiteSpace(codVendedor)) items = items.Where(x => x.CodVendedor != null && x.CodVendedor.Equals(codVendedor.Trim(), StringComparison.OrdinalIgnoreCase));
-        else if (IsSellerScope()) items = items.Where(x => x.CodVendedor != null && x.CodVendedor.Equals(CurrentUserCodVendedor, StringComparison.OrdinalIgnoreCase));
+        else if (Sagrisa.Application.Common.DivisionScopeHelper.IsSeller(CurrentUserRole)) items = items.Where(x => x.CodVendedor != null && x.CodVendedor.Equals(CurrentUserCodVendedor, StringComparison.OrdinalIgnoreCase));
         var size = Math.Clamp(pageSize, 1, 200);
         var data = items.OrderByDescending(x => x.CreatedAt).Skip((Math.Max(1, pageNumber) - 1) * size).Take(size).Select(MapCobro).ToList();
         return Ok(new { success = true, message = "Cobros obtenidos.", data });
@@ -75,6 +75,7 @@ public sealed class CobrosController(
     {
         var cobro = await cobroRepository.ObtenerPorIdAsync(id, cancellationToken);
         if (cobro is null) return NotFound(new { success = false, message = "Cobro no encontrado." });
+        if (!await CanAccessCustomer(cobro.CodCliente, cancellationToken)) return Forbid();
         if (!Enum.TryParse<PaymentStatus>(request.Status, true, out var status)) return BadRequest(new { success = false, message = "Estado de cobro inválido." });
         if (status == PaymentStatus.Applied && cobro.Status != PaymentStatus.Applied)
         {
@@ -99,18 +100,8 @@ public sealed class CobrosController(
         return string.IsNullOrWhiteSpace(number) ? null : await facturaRepository.ObtenerPorNumeroAsync(number, cancellationToken);
     }
 
-    private async Task<HashSet<string>?> GetAllowedCustomerCodes(CancellationToken cancellationToken)
-    {
-        if (IsPrivileged()) return null;
-        var customers = await clienteRepository.ObtenerTodosAsync(cancellationToken);
-        if (IsCustomer())
-        {
-            var own = customers.FirstOrDefault(x => string.Equals(x.Dui, CurrentUserDui, StringComparison.OrdinalIgnoreCase) || (CurrentUserId.HasValue && x.ProfileId == CurrentUserId));
-            return own is null ? [] : [own.CodCliente];
-        }
-        var sellers = await GetAllowedSellerCodes(cancellationToken);
-        return customers.Where(x => x.Vendedor is not null && sellers.Contains(x.Vendedor)).Select(x => x.CodCliente).ToHashSet(StringComparer.OrdinalIgnoreCase);
-    }
+    private Task<HashSet<string>?> GetAllowedCustomerCodes(CancellationToken cancellationToken) =>
+        GetScopedCustomerCodesAsync(clienteRepository, usuarioRepository, cancellationToken);
 
     private async Task<bool> CanAccessCustomer(string code, CancellationToken cancellationToken)
     {
@@ -118,20 +109,6 @@ public sealed class CobrosController(
         return allowed is null || allowed.Contains(code);
     }
 
-    private async Task<HashSet<string>> GetAllowedSellerCodes(CancellationToken cancellationToken)
-    {
-        if (IsSellerScope()) return [CurrentUserCodVendedor ?? string.Empty];
-        if (string.Equals(CurrentUserRole, "Supervisor", StringComparison.OrdinalIgnoreCase))
-        {
-            var users = await usuarioRepository.ObtenerTodosAsync(cancellationToken);
-            return users.Where(x => string.Equals(x.SupervisadoPor, CurrentUserDui, StringComparison.OrdinalIgnoreCase) || string.Equals(x.GerenciadoPor, CurrentUserDui, StringComparison.OrdinalIgnoreCase)).Select(x => x.CodVendedor).Where(x => !string.IsNullOrWhiteSpace(x)).Cast<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
-        }
-        return [];
-    }
-
-    private bool IsPrivileged() => CurrentUserRole is "Admin" or "Director" or "Gerente";
-    private bool IsCustomer() => string.Equals(CurrentUserRole, "Cliente", StringComparison.OrdinalIgnoreCase);
-    private bool IsSellerScope() => string.Equals(CurrentUserRole, "Vendedor", StringComparison.OrdinalIgnoreCase);
     private static object MapCobro(Cobro x) => new { id = x.Id, invoiceId = x.FacturaId, invoiceNumber = x.NumFactura, customerId = x.CodCliente, customerName = x.CodCliente, amount = x.Monto, paymentMethod = x.MetodoPago.ToString().ToLowerInvariant(), reference = x.Referencia, receiptFileName = x.ComprobanteUrl, signatureDataUrl = x.FirmaUrl, date = x.CreatedAt, status = x.Status.ToString().ToLowerInvariant() };
     private static string? FirstNonEmpty(params string?[] values) => values.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x))?.Trim();
     private static PaymentMethod? ParsePaymentMethod(string? value) => string.IsNullOrWhiteSpace(value) ? PaymentMethod.Transferencia : value.Trim().ToLowerInvariant() switch { "efectivo" or "cash" or "1" => PaymentMethod.Efectivo, "transferencia" or "transfer" or "2" => PaymentMethod.Transferencia, "cheque" or "check" or "3" => PaymentMethod.Cheque, _ => null };

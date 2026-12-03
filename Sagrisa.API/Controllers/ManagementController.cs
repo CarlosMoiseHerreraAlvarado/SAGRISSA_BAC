@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Sagrisa.Application.Common;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Enums;
 using System.Globalization;
@@ -23,11 +24,9 @@ public sealed class ManagementController(
     [HttpGet("analytics")]
     public async Task<IActionResult> Analytics([FromQuery] string? area = null, CancellationToken cancellationToken = default)
     {
-        string? effectiveArea = area;
-        if (string.IsNullOrWhiteSpace(effectiveArea) && string.Equals(CurrentUserRole, "Gerente", StringComparison.OrdinalIgnoreCase))
-        {
-            effectiveArea = CurrentUserDivision;
-        }
+        string? effectiveArea = DivisionScopeHelper.IsDivisionManager(CurrentUserRole)
+            ? CurrentUserDivision
+            : area;
 
         var allowedCustomers = await GetScopedCustomerCodes(cancellationToken);
         var orders = (await GetScopedOrders(cancellationToken, effectiveArea))
@@ -207,11 +206,9 @@ public sealed class ManagementController(
         [FromQuery] string? area = null,
         CancellationToken cancellationToken = default)
     {
-        string? effectiveArea = area;
-        if (string.IsNullOrWhiteSpace(effectiveArea) && string.Equals(CurrentUserRole, "Gerente", StringComparison.OrdinalIgnoreCase))
-        {
-            effectiveArea = CurrentUserDivision;
-        }
+        string? effectiveArea = DivisionScopeHelper.IsDivisionManager(CurrentUserRole)
+            ? CurrentUserDivision
+            : area;
 
         var users = (await GetScopedUsers(cancellationToken, effectiveArea)).ToList();
         if (!string.IsNullOrWhiteSpace(vendedor))
@@ -259,11 +256,9 @@ public sealed class ManagementController(
         [FromQuery] string? area = null,
         CancellationToken cancellationToken = default)
     {
-        string? effectiveArea = area;
-        if (string.IsNullOrWhiteSpace(effectiveArea) && string.Equals(CurrentUserRole, "Gerente", StringComparison.OrdinalIgnoreCase))
-        {
-            effectiveArea = CurrentUserDivision;
-        }
+        string? effectiveArea = DivisionScopeHelper.IsDivisionManager(CurrentUserRole)
+            ? CurrentUserDivision
+            : area;
 
         var periodType = (periodo ?? scope ?? "mensual").Trim().ToLowerInvariant();
         DateTime periodStart;
@@ -320,14 +315,8 @@ public sealed class ManagementController(
         }
 
         var allMetas = (await metaRepository.ObtenerAsync(periodStart, periodEnd, cancellationToken)) ?? [];
-        var metas = allMetas
-            .Where(x => string.IsNullOrWhiteSpace(scope) || string.Equals(x.PeriodoTipo, scope, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        var scopedOrders = (await GetScopedOrders(cancellationToken, effectiveArea))
-            .Where(IsSaleOrder)
-            .Where(x => x.FechaPedido >= periodStart && x.FechaPedido <= periodEnd)
-            .ToList();
+        var isVendedor = string.Equals(CurrentUserRole, "Vendedor", StringComparison.OrdinalIgnoreCase);
+        var isSupervisor = string.Equals(CurrentUserRole, "Supervisor", StringComparison.OrdinalIgnoreCase);
 
         var scopedUsers = (await GetScopedUsers(cancellationToken, effectiveArea)).ToList();
         if (!string.IsNullOrWhiteSpace(vendedor))
@@ -342,6 +331,31 @@ public sealed class ManagementController(
         var usersBySeller = scopedUsers
             .Where(x => !string.IsNullOrWhiteSpace(x.CodVendedor))
             .ToDictionary(x => x.CodVendedor!, StringComparer.OrdinalIgnoreCase);
+
+        var metas = allMetas
+            .Where(x => string.IsNullOrWhiteSpace(scope) || string.Equals(x.PeriodoTipo, scope, StringComparison.OrdinalIgnoreCase))
+            .Where(x =>
+            {
+                if (isVendedor)
+                {
+                    return !string.IsNullOrWhiteSpace(CurrentUserCodVendedor) &&
+                           !string.IsNullOrWhiteSpace(x.VendedorCodigo) &&
+                           string.Equals(x.VendedorCodigo.Trim(), CurrentUserCodVendedor.Trim(), StringComparison.OrdinalIgnoreCase);
+                }
+                if (isSupervisor)
+                {
+                    if (!string.IsNullOrWhiteSpace(x.VendedorCodigo))
+                        return usersBySeller.ContainsKey(x.VendedorCodigo.Trim());
+                    return !string.IsNullOrWhiteSpace(CurrentUserDivision) && MatchAreaOrDivision(x.DivisionCodigo, CurrentUserDivision);
+                }
+                return true;
+            })
+            .ToList();
+
+        var scopedOrders = (await GetScopedOrders(cancellationToken, effectiveArea))
+            .Where(IsSaleOrder)
+            .Where(x => x.FechaPedido >= periodStart && x.FechaPedido <= periodEnd)
+            .ToList();
 
         var allPayments = (await cobroRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
         var appliedPayments = allPayments
@@ -388,8 +402,17 @@ public sealed class ManagementController(
                 };
             }).ToList();
         }
+        else if (isVendedor)
+        {
+            // Vendedor sin metas individuales en BD no debe recibir el fallback global de 5 divisiones ($780k)
+            data = [];
+        }
         else
         {
+            var supervisorAreaFilter = !string.IsNullOrWhiteSpace(effectiveArea)
+                ? effectiveArea
+                : (isSupervisor ? CurrentUserDivision : null);
+
             var divisionDefinitions = new (string Code, string Name, decimal Proj)[]
             {
                 ("AGR", "Agrícola", 200000m),
@@ -400,7 +423,7 @@ public sealed class ManagementController(
             };
 
             data = divisionDefinitions
-                .Where(d => string.IsNullOrWhiteSpace(effectiveArea) || MatchAreaOrDivision(d.Name, effectiveArea) || MatchAreaOrDivision(d.Code, effectiveArea))
+                .Where(d => string.IsNullOrWhiteSpace(supervisorAreaFilter) || MatchAreaOrDivision(d.Name, supervisorAreaFilter) || MatchAreaOrDivision(d.Code, supervisorAreaFilter))
                 .Select(d =>
                 {
                     var divSellerCodes = usersBySeller
@@ -529,7 +552,7 @@ public sealed class ManagementController(
         var numFact = !string.IsNullOrWhiteSpace(pedido.NumFactura) ? pedido.NumFactura : pedido.NumPedido;
         var userName = User.Identity?.Name ?? CurrentUserDui ?? "Sistema";
 
-        if (!IsPrivileged())
+        if (!IsGlobalPrivileged())
         {
             var scopedOrders = await GetScopedOrders(cancellationToken);
             if (!scopedOrders.Any(x => x.Id == pedido.Id))
@@ -627,49 +650,19 @@ public sealed class ManagementController(
         return File(Encoding.UTF8.GetBytes(csv.ToString()), "text/csv", $"SAGRISA_{id}.csv");
     }
 
-    private static bool MatchAreaOrDivision(string? userDivision, string? requestedArea)
-    {
-        if (string.IsNullOrWhiteSpace(requestedArea) ||
-            string.Equals(requestedArea, "all", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(requestedArea, "todas", StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        if (string.IsNullOrWhiteSpace(userDivision))
-            return false;
-
-        var d = userDivision.Trim().ToLowerInvariant();
-        var a = requestedArea.Trim().ToLowerInvariant();
-
-        if (a is "a" or "agr" or "agricola" or "agrícola")
-            return d.Contains("agri") || d == "a" || d == "agr";
-        if (a is "v" or "vet" or "veterinaria")
-            return d.Contains("vet") || d == "v" || d == "vet";
-        if (a is "i" or "ind" or "industrial")
-            return d.Contains("ind") || d == "i" || d == "ind";
-        if (a is "t" or "tal" or "taller" or "talleres")
-            return d.Contains("tal") || d == "t" || d == "tal";
-        if (a is "p" or "pro" or "proyectos")
-            return d.Contains("pro") || d == "p" || d == "pro";
-
-        return d.Contains(a) || a.Contains(d);
-    }
+    private static bool MatchAreaOrDivision(string? userDivision, string? requestedArea) =>
+        DivisionScopeHelper.MatchAreaOrDivision(userDivision, requestedArea);
 
     private async Task<IReadOnlyCollection<Sagrisa.Domain.Entities.Pedido>> GetScopedOrders(CancellationToken cancellationToken, string? areaOverride = null)
     {
         var orders = (await pedidoRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
-        string? targetArea = areaOverride;
-        if (string.IsNullOrWhiteSpace(targetArea) && string.Equals(CurrentUserRole, "Gerente", StringComparison.OrdinalIgnoreCase))
+        if (IsGlobalPrivileged())
         {
-            targetArea = CurrentUserDivision;
-        }
-
-        if (IsPrivileged())
-        {
-            if (!string.IsNullOrWhiteSpace(targetArea))
+            if (!string.IsNullOrWhiteSpace(areaOverride))
             {
                 var users = (await usuarioRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
                 var areaSellerCodes = users
-                    .Where(u => MatchAreaOrDivision(u.Division, targetArea))
+                    .Where(u => MatchAreaOrDivision(u.Division, areaOverride))
                     .Where(u => !string.IsNullOrWhiteSpace(u.CodVendedor))
                     .Select(u => u.CodVendedor!)
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -686,19 +679,27 @@ public sealed class ManagementController(
     private async Task<IReadOnlyCollection<Sagrisa.Domain.Entities.Usuario>> GetScopedUsers(CancellationToken cancellationToken, string? areaOverride = null)
     {
         var users = (await usuarioRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
-        string? targetArea = areaOverride;
-        if (string.IsNullOrWhiteSpace(targetArea) && string.Equals(CurrentUserRole, "Gerente", StringComparison.OrdinalIgnoreCase))
+        if (IsGlobalPrivileged())
         {
-            targetArea = CurrentUserDivision;
-        }
-
-        if (IsPrivileged())
-        {
-            if (!string.IsNullOrWhiteSpace(targetArea))
+            if (!string.IsNullOrWhiteSpace(areaOverride))
             {
-                return users.Where(u => MatchAreaOrDivision(u.Division, targetArea)).ToList();
+                return users.Where(u => MatchAreaOrDivision(u.Division, areaOverride)).ToList();
             }
             return users;
+        }
+
+        if (DivisionScopeHelper.IsDivisionManager(CurrentUserRole))
+        {
+            var hasDivision = !string.IsNullOrWhiteSpace(CurrentUserDivision);
+            var hasManagerDui = !string.IsNullOrWhiteSpace(CurrentUserDui);
+            if (!hasDivision && !hasManagerDui)
+            {
+                return [];
+            }
+
+            return users.Where(u =>
+                (hasDivision && MatchAreaOrDivision(u.Division, CurrentUserDivision)) ||
+                (hasManagerDui && string.Equals(u.GerenciadoPor, CurrentUserDui, StringComparison.OrdinalIgnoreCase))).ToList();
         }
 
         return users.Where(x => string.Equals(x.SupervisadoPor, CurrentUserDui, StringComparison.OrdinalIgnoreCase) || string.Equals(x.GerenciadoPor, CurrentUserDui, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -712,14 +713,12 @@ public sealed class ManagementController(
 
     private async Task<HashSet<string>?> GetScopedCustomerCodes(CancellationToken cancellationToken)
     {
-        if (IsPrivileged()) return null;
+        if (IsGlobalPrivileged()) return null;
         var customers = (await clienteRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
         if (string.Equals(CurrentUserRole, "Vendedor", StringComparison.OrdinalIgnoreCase)) return customers.Where(x => x.Vendedor == CurrentUserCodVendedor).Select(x => x.CodCliente).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var sellers = await GetAllowedSellerCodes(cancellationToken);
         return customers.Where(x => x.Vendedor is not null && sellers.Contains(x.Vendedor)).Select(x => x.CodCliente).ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
-
-    private bool IsPrivileged() => CurrentUserRole is "Admin" or "Director" or "Gerente";
 }
 
 public sealed class ApprovalDecisionRequest { public string? Decision { get; set; } public string? Comment { get; set; } }

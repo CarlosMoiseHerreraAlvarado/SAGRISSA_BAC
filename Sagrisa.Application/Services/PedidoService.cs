@@ -55,7 +55,7 @@ public class PedidoService : IPedidoService
         return ApiResponse<PedidoDetalladoResponseDto>.Ok(MapToDetalladoResponseDto(pedido, cliente?.NomCliente));
     }
 
-    public async Task<ApiResponse<PedidoDetalladoResponseDto>> CrearPedidoAsync(CrearPedidoDto request, string? codVendedorAuth = null, CancellationToken cancellationToken = default)
+    public async Task<ApiResponse<PedidoDetalladoResponseDto>> CrearPedidoAsync(CrearPedidoDto request, string? codVendedorAuth = null, CancellationToken cancellationToken = default, string? rolAuth = null)
     {
         if (request is null || string.IsNullOrWhiteSpace(request.CodCliente)) return ApiResponse<PedidoDetalladoResponseDto>.Fail("El código de cliente es obligatorio.");
         if (request.Detalles is null || request.Detalles.Count == 0) return ApiResponse<PedidoDetalladoResponseDto>.Fail("El pedido debe contener al menos un producto.");
@@ -79,6 +79,19 @@ public class PedidoService : IPedidoService
         if (cliente.EstaBloqueado) return ApiResponse<PedidoDetalladoResponseDto>.Fail($"El cliente '{request.CodCliente}' se encuentra bloqueado (HOLD) para pedidos.");
 
         var authenticatedSeller = FirstNonEmpty(codVendedorAuth);
+        var clientSeller = FirstNonEmpty(cliente.Vendedor);
+        if (string.Equals(rolAuth, "Vendedor", StringComparison.OrdinalIgnoreCase))
+        {
+            if (authenticatedSeller is null || !string.Equals(clientSeller, authenticatedSeller, StringComparison.OrdinalIgnoreCase))
+            {
+                return ApiResponse<PedidoDetalladoResponseDto>.Fail($"El cliente '{cliente.CodCliente}' no pertenece a tu cartera asignada.");
+            }
+        }
+        else if (authenticatedSeller is not null && clientSeller is not null && !string.Equals(authenticatedSeller, "admin", StringComparison.OrdinalIgnoreCase) && !string.Equals(clientSeller, authenticatedSeller, StringComparison.OrdinalIgnoreCase))
+        {
+            return ApiResponse<PedidoDetalladoResponseDto>.Fail($"El cliente '{cliente.CodCliente}' no pertenece a tu cartera asignada.");
+        }
+
         var requestedSeller = FirstNonEmpty(request.CodVendedor);
         if (authenticatedSeller is not null && requestedSeller is not null && !string.Equals(authenticatedSeller, requestedSeller, StringComparison.OrdinalIgnoreCase))
             return ApiResponse<PedidoDetalladoResponseDto>.Fail("El vendedor del pedido no coincide con la sesión activa.");
@@ -159,12 +172,11 @@ public class PedidoService : IPedidoService
         return ApiResponse<PedidoDetalladoResponseDto>.Ok(MapToDetalladoResponseDto(creado, cliente.NomCliente), message);
     }
 
-    public async Task<ApiResponse<PagedResult<PedidoEncabezadoDto>>> ObtenerPaginadoParaUsuarioAsync(PaginationFilter filter, string? rol, string? dui, Guid? userId, string? codVendedor, string? codCliente, CancellationToken cancellationToken = default)
+    public async Task<ApiResponse<PagedResult<PedidoEncabezadoDto>>> ObtenerPaginadoParaUsuarioAsync(PaginationFilter filter, string? rol, string? dui, Guid? userId, string? codVendedor, string? codCliente, CancellationToken cancellationToken = default, string? division = null)
     {
-        var pedidos = await ObtenerAlcanceAsync(rol, dui, userId, codVendedor, cancellationToken);
-        if (string.Equals(rol, "Admin", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(rol, "Director", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(rol, "Gerente", StringComparison.OrdinalIgnoreCase))
+        var pedidos = await ObtenerAlcanceAsync(rol, dui, userId, codVendedor, division, cancellationToken);
+        if (Sagrisa.Application.Common.DivisionScopeHelper.IsGlobalPrivileged(rol) ||
+            Sagrisa.Application.Common.DivisionScopeHelper.IsDivisionManager(rol))
         {
             if (!string.IsNullOrWhiteSpace(codVendedor))
                 pedidos = pedidos.Where(x => string.Equals(x.CodVendedor, codVendedor.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
@@ -196,12 +208,12 @@ public class PedidoService : IPedidoService
         });
     }
 
-    public async Task<ApiResponse<PedidoDetalladoResponseDto>> ObtenerPorNumeroParaUsuarioAsync(string numero, string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken = default)
+    public async Task<ApiResponse<PedidoDetalladoResponseDto>> ObtenerPorNumeroParaUsuarioAsync(string numero, string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken = default, string? division = null)
     {
         if (string.IsNullOrWhiteSpace(numero)) return ApiResponse<PedidoDetalladoResponseDto>.Fail("El número de pedido es obligatorio.");
         var pedido = await _pedidoRepository.ObtenerPorNumeroAsync(numero.Trim(), cancellationToken);
         if (pedido is null) return ApiResponse<PedidoDetalladoResponseDto>.Fail($"Pedido '{numero}' no encontrado.");
-        var allowed = await ObtenerAlcanceAsync(rol, dui, userId, codVendedor, cancellationToken);
+        var allowed = await ObtenerAlcanceAsync(rol, dui, userId, codVendedor, division, cancellationToken);
         if (!allowed.Any(x => x.Id == pedido.Id))
             return ApiResponse<PedidoDetalladoResponseDto>.Fail("El pedido no pertenece al alcance del usuario.");
 
@@ -209,12 +221,17 @@ public class PedidoService : IPedidoService
         return ApiResponse<PedidoDetalladoResponseDto>.Ok(MapToDetalladoResponseDto(pedido, cliente?.NomCliente));
     }
 
-    private async Task<IReadOnlyCollection<Pedido>> ObtenerAlcanceAsync(string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken)
+    private async Task<IReadOnlyCollection<Pedido>> ObtenerAlcanceAsync(string? rol, string? dui, Guid? userId, string? codVendedor, string? division, CancellationToken cancellationToken)
     {
         var pedidos = await _pedidoRepository.ObtenerTodosAsync(cancellationToken);
-        if (string.Equals(rol, "Admin", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(rol, "Director", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(rol, "Gerente", StringComparison.OrdinalIgnoreCase)) return pedidos;
+        if (Sagrisa.Application.Common.DivisionScopeHelper.IsGlobalPrivileged(rol)) return pedidos;
+        if (Sagrisa.Application.Common.DivisionScopeHelper.IsDivisionManager(rol))
+        {
+            if (_usuarioRepository is null) return [];
+            var users = await _usuarioRepository.ObtenerTodosAsync(cancellationToken);
+            var sellers = Sagrisa.Application.Common.DivisionScopeHelper.GetManagerSellerCodes(users, division, dui);
+            return pedidos.Where(x => x.CodVendedor is not null && sellers.Contains(x.CodVendedor)).ToList();
+        }
         if (string.Equals(rol, "Cliente", StringComparison.OrdinalIgnoreCase))
         {
             var cliente = (await _clienteRepository.ObtenerTodosAsync(cancellationToken))
@@ -226,8 +243,7 @@ public class PedidoService : IPedidoService
         if (string.Equals(rol, "Supervisor", StringComparison.OrdinalIgnoreCase) && _usuarioRepository is not null)
         {
             var users = await _usuarioRepository.ObtenerTodosAsync(cancellationToken);
-            var sellers = users.Where(x => string.Equals(x.SupervisadoPor, dui, StringComparison.OrdinalIgnoreCase) || string.Equals(x.GerenciadoPor, dui, StringComparison.OrdinalIgnoreCase))
-                .Select(x => x.CodVendedor).Where(x => !string.IsNullOrWhiteSpace(x)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var sellers = Sagrisa.Application.Common.DivisionScopeHelper.GetSupervisorSellerCodes(users, dui);
             return pedidos.Where(x => x.CodVendedor is not null && sellers.Contains(x.CodVendedor)).ToList();
         }
         return [];

@@ -64,9 +64,9 @@ namespace Sagrisa.Application.Services
             return ApiResponse<ClienteDto>.Ok(MapToDto(cliente));
         }
 
-        public async Task<ApiResponse<PagedResult<ClienteDto>>> ObtenerPaginadoParaUsuarioAsync(PaginationFilter filter, string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken = default)
+        public async Task<ApiResponse<PagedResult<ClienteDto>>> ObtenerPaginadoParaUsuarioAsync(PaginationFilter filter, string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken = default, string? division = null)
         {
-            var clientes = await ObtenerAlcanceAsync(rol, dui, userId, codVendedor, cancellationToken);
+            var clientes = await ObtenerAlcanceAsync(rol, dui, userId, codVendedor, division, cancellationToken);
             var query = clientes.AsEnumerable();
             if (!string.IsNullOrWhiteSpace(filter.Query))
             {
@@ -88,23 +88,31 @@ namespace Sagrisa.Application.Services
             });
         }
 
-        public async Task<ApiResponse<ClienteDto>> ObtenerPorCodigoParaUsuarioAsync(string codigo, string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken = default)
+        public async Task<ApiResponse<ClienteDto>> ObtenerPorCodigoParaUsuarioAsync(string codigo, string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken = default, string? division = null)
         {
             if (string.IsNullOrWhiteSpace(codigo)) return ApiResponse<ClienteDto>.Fail("El código de cliente es obligatorio.");
-            var cliente = (await ObtenerAlcanceAsync(rol, dui, userId, codVendedor, cancellationToken))
+            var cliente = (await ObtenerAlcanceAsync(rol, dui, userId, codVendedor, division, cancellationToken))
                 .FirstOrDefault(x => string.Equals(x.CodCliente, codigo.Trim(), StringComparison.OrdinalIgnoreCase));
             return cliente is null
                 ? ApiResponse<ClienteDto>.Fail($"Cliente '{codigo}' no encontrado en el alcance del usuario.")
                 : ApiResponse<ClienteDto>.Ok(MapToDto(cliente));
         }
 
-        private async Task<IReadOnlyCollection<Cliente>> ObtenerAlcanceAsync(string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken)
+        private async Task<IReadOnlyCollection<Cliente>> ObtenerAlcanceAsync(string? rol, string? dui, Guid? userId, string? codVendedor, string? division, CancellationToken cancellationToken)
         {
             var clientes = await _clienteRepository.ObtenerTodosAsync(cancellationToken);
-            if (string.Equals(rol, "Admin", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(rol, "Director", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(rol, "Gerente", StringComparison.OrdinalIgnoreCase))
+            if (Sagrisa.Application.Common.DivisionScopeHelper.IsGlobalPrivileged(rol))
                 return string.IsNullOrWhiteSpace(codVendedor) ? clientes : clientes.Where(x => string.Equals(x.Vendedor, codVendedor, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (Sagrisa.Application.Common.DivisionScopeHelper.IsDivisionManager(rol))
+            {
+                if (_usuarioRepository is null) return [];
+                var users = await _usuarioRepository.ObtenerTodosAsync(cancellationToken);
+                var sellers = Sagrisa.Application.Common.DivisionScopeHelper.GetManagerSellerCodes(users, division, dui);
+                var scoped = clientes.Where(x => x.Vendedor is not null && sellers.Contains(x.Vendedor));
+                if (!string.IsNullOrWhiteSpace(codVendedor))
+                    scoped = scoped.Where(x => string.Equals(x.Vendedor, codVendedor, StringComparison.OrdinalIgnoreCase));
+                return scoped.ToList();
+            }
             if (string.Equals(rol, "Cliente", StringComparison.OrdinalIgnoreCase))
                 return clientes.Where(x => string.Equals(x.Dui, dui, StringComparison.OrdinalIgnoreCase) || (userId.HasValue && x.ProfileId == userId)).ToList();
             if (string.Equals(rol, "Vendedor", StringComparison.OrdinalIgnoreCase))
@@ -112,8 +120,7 @@ namespace Sagrisa.Application.Services
             if (string.Equals(rol, "Supervisor", StringComparison.OrdinalIgnoreCase) && _usuarioRepository is not null)
             {
                 var users = await _usuarioRepository.ObtenerTodosAsync(cancellationToken);
-                var sellers = users.Where(x => string.Equals(x.SupervisadoPor, dui, StringComparison.OrdinalIgnoreCase) || string.Equals(x.GerenciadoPor, dui, StringComparison.OrdinalIgnoreCase))
-                    .Select(x => x.CodVendedor).Where(x => !string.IsNullOrWhiteSpace(x)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var sellers = Sagrisa.Application.Common.DivisionScopeHelper.GetSupervisorSellerCodes(users, dui);
                 return clientes.Where(x => x.Vendedor is not null && sellers.Contains(x.Vendedor)).ToList();
             }
             return [];

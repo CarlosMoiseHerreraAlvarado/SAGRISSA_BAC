@@ -40,7 +40,7 @@ namespace Sagrisa.API.Controllers
 
             var result = await _pedidoService.ObtenerPaginadoParaUsuarioAsync(
                 filter, CurrentUserRole, CurrentUserDui, CurrentUserId, effectiveVendedor,
-                codCliente, cancellationToken);
+                codCliente, cancellationToken, CurrentUserDivision);
 
             return HandleResponse(result);
         }
@@ -53,7 +53,7 @@ namespace Sagrisa.API.Controllers
         [ProducesResponseType(StatusCodes.Status404NotFound)]
         public async Task<IActionResult> ObtenerPorNumero(string numero, CancellationToken cancellationToken)
         {
-            var result = await _pedidoService.ObtenerPorNumeroParaUsuarioAsync(numero, CurrentUserRole, CurrentUserDui, CurrentUserId, CurrentUserCodVendedor, cancellationToken);
+            var result = await _pedidoService.ObtenerPorNumeroParaUsuarioAsync(numero, CurrentUserRole, CurrentUserDui, CurrentUserId, CurrentUserCodVendedor, cancellationToken, CurrentUserDivision);
             return HandleResponse(result);
         }
 
@@ -72,7 +72,11 @@ namespace Sagrisa.API.Controllers
                 return BadRequest(ApiResponse<PedidoDetalladoResponseDto>.Fail("Datos de pedido inválidos.", errors));
             }
 
-            var result = await _pedidoService.CrearPedidoAsync(request, CurrentUserCodVendedor, cancellationToken);
+            var result = await _pedidoService.CrearPedidoAsync(request, CurrentUserCodVendedor, cancellationToken, CurrentUserRole);
+            if (!result.Success && result.Message.Contains("no pertenece a tu cartera", StringComparison.OrdinalIgnoreCase))
+            {
+                return StatusCode(StatusCodes.Status403Forbidden, result);
+            }
             return HandleResponse(result);
         }
     }

@@ -22,8 +22,8 @@ namespace Sagrisa.Application.Interfaces.Services
         Task<ApiResponse<IReadOnlyCollection<ClienteDto>>> ObtenerTodosAsync(string? vendedor = null, CancellationToken cancellationToken = default);
         Task<ApiResponse<PagedResult<ClienteDto>>> ObtenerPaginadoAsync(PaginationFilter filter, string? vendedor = null, CancellationToken cancellationToken = default);
         Task<ApiResponse<ClienteDto>> ObtenerPorCodigoAsync(string codigo, CancellationToken cancellationToken = default);
-        Task<ApiResponse<PagedResult<ClienteDto>>> ObtenerPaginadoParaUsuarioAsync(PaginationFilter filter, string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken = default);
-        Task<ApiResponse<ClienteDto>> ObtenerPorCodigoParaUsuarioAsync(string codigo, string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken = default);
+        Task<ApiResponse<PagedResult<ClienteDto>>> ObtenerPaginadoParaUsuarioAsync(PaginationFilter filter, string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken = default, string? division = null);
+        Task<ApiResponse<ClienteDto>> ObtenerPorCodigoParaUsuarioAsync(string codigo, string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken = default, string? division = null);
     }
 
     public interface IProductoService
@@ -39,9 +39,9 @@ namespace Sagrisa.Application.Interfaces.Services
         Task<ApiResponse<IReadOnlyCollection<PedidoEncabezadoDto>>> ObtenerTodosAsync(CancellationToken cancellationToken = default);
         Task<ApiResponse<PagedResult<PedidoEncabezadoDto>>> ObtenerPaginadoAsync(PaginationFilter filter, string? codVendedor = null, string? codCliente = null, CancellationToken cancellationToken = default);
         Task<ApiResponse<PedidoDetalladoResponseDto>> ObtenerPorNumeroAsync(string numero, CancellationToken cancellationToken = default);
-        Task<ApiResponse<PedidoDetalladoResponseDto>> CrearPedidoAsync(CrearPedidoDto request, string? codVendedorAuth = null, CancellationToken cancellationToken = default);
-        Task<ApiResponse<PagedResult<PedidoEncabezadoDto>>> ObtenerPaginadoParaUsuarioAsync(PaginationFilter filter, string? rol, string? dui, Guid? userId, string? codVendedor, string? codCliente, CancellationToken cancellationToken = default);
-        Task<ApiResponse<PedidoDetalladoResponseDto>> ObtenerPorNumeroParaUsuarioAsync(string numero, string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken = default);
+        Task<ApiResponse<PedidoDetalladoResponseDto>> CrearPedidoAsync(CrearPedidoDto request, string? codVendedorAuth = null, CancellationToken cancellationToken = default, string? rolAuth = null);
+        Task<ApiResponse<PagedResult<PedidoEncabezadoDto>>> ObtenerPaginadoParaUsuarioAsync(PaginationFilter filter, string? rol, string? dui, Guid? userId, string? codVendedor, string? codCliente, CancellationToken cancellationToken = default, string? division = null);
+        Task<ApiResponse<PedidoDetalladoResponseDto>> ObtenerPorNumeroParaUsuarioAsync(string numero, string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken = default, string? division = null);
     }
 
 }
