@@ -7,6 +7,7 @@ namespace Sagrisa.Application.DTOs.Pedidos
         public Guid Id { get; set; }
         public string NumPedido { get; set; } = string.Empty;
         public string CodCliente { get; set; } = string.Empty;
+        public string? NomCliente { get; set; }
         public string? CodVendedor { get; set; }
         public string Tpago { get; set; } = "Contado";
         public string FechaPedido { get; set; } = string.Empty;
@@ -31,5 +32,6 @@ namespace Sagrisa.Application.DTOs.Pedidos
         public string Estatus { get; set; } = string.Empty;
         public string NumFactura { get; set; } = string.Empty;
         public string ErrCorreo { get; set; } = string.Empty;
+        public int CantidadItems { get; set; }
     }
 }

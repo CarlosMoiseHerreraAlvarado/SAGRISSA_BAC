@@ -1,5 +1,7 @@
+using System.Reflection;
 using System.Security.Claims;
 using System.Text.Json;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Moq;
@@ -243,5 +245,25 @@ public sealed class ManagementControllerTests
         Assert.Equal(2, regCol.GetArrayLength());
         Assert.Equal(8, topCli.GetArrayLength());
         Assert.Equal(5, artCls.GetArrayLength());
+    }
+
+    [Fact]
+    public void ApprovalDecision_AtributoAuthorize_RestringidoSoloAAdminYGerente()
+    {
+        var decisionMethod = typeof(ManagementController).GetMethod(nameof(ManagementController.ApprovalDecision));
+        var approvalsMethod = typeof(ManagementController).GetMethod(nameof(ManagementController.Approvals));
+
+        Assert.NotNull(decisionMethod);
+        Assert.NotNull(approvalsMethod);
+
+        var decisionAuth = decisionMethod!.GetCustomAttribute<AuthorizeAttribute>();
+        var approvalsAuth = approvalsMethod!.GetCustomAttribute<AuthorizeAttribute>();
+
+        Assert.NotNull(decisionAuth);
+        Assert.Equal("Admin,Gerente", decisionAuth!.Roles);
+
+        Assert.NotNull(approvalsAuth);
+        Assert.Equal("Admin,Gerente,Supervisor", approvalsAuth!.Roles);
+        Assert.DoesNotContain("Director", approvalsAuth.Roles!, StringComparison.OrdinalIgnoreCase);
     }
 }

@@ -438,7 +438,7 @@ public sealed class ManagementController(
         return Ok(new { success = true, message = "Metas obtenidas.", data });
     }
 
-    [Authorize(Roles = "Admin,Director,Gerente,Supervisor")]
+    [Authorize(Roles = "Admin,Gerente,Supervisor")]
     [HttpGet("approvals")]
     public async Task<IActionResult> Approvals(CancellationToken cancellationToken)
     {
@@ -507,7 +507,7 @@ public sealed class ManagementController(
         return Ok(new { success = true, message = "Aprobaciones obtenidas.", data });
     }
 
-    [Authorize(Roles = "Admin,Director,Gerente,Supervisor")]
+    [Authorize(Roles = "Admin,Gerente")]
     [HttpPost("approvals/{id}/decision")]
     public async Task<IActionResult> ApprovalDecision(string id, [FromBody] ApprovalDecisionRequest request, CancellationToken cancellationToken)
     {

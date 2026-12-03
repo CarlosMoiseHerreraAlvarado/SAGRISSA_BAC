@@ -3,6 +3,7 @@ using Sagrisa.Application.DTOs.Pedidos;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Application.Services;
 using Sagrisa.Domain.Entities;
+using Sagrisa.Domain.Enums;
 
 namespace Sagrisa.UnitTests.Services
 {
@@ -80,6 +81,166 @@ namespace Sagrisa.UnitTests.Services
             // Assert
             Assert.False(result.Success);
             Assert.Contains("inactivo", result.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public async Task ObtenerPorNumeroParaUsuarioAsync_DevuelveNomClienteYCantidadItems()
+        {
+            // Arrange
+            var pedidoId = Guid.NewGuid();
+            var pedido = new Pedido
+            {
+                Id = pedidoId,
+                NumPedido = "230075",
+                CodCliente = "SVC7320",
+                CodVendedor = "SVAARTEAGA",
+                Detalles =
+                [
+                    new PedidoDetalle { Id = Guid.NewGuid(), OrderId = pedidoId, NumPedido = "230075", CodProducto = "SKU-1", NomProducto = "Producto 1", Cantidad = 2, PrecioUnitario = 10m, PrecioTotal = 20m },
+                    new PedidoDetalle { Id = Guid.NewGuid(), OrderId = pedidoId, NumPedido = "230075", CodProducto = "SKU-2", NomProducto = "Producto 2", Cantidad = 1, PrecioUnitario = 5m, PrecioTotal = 5m }
+                ]
+            };
+
+            _pedidoRepoMock.Setup(r => r.ObtenerPorNumeroAsync("230075", It.IsAny<CancellationToken>())).ReturnsAsync(pedido);
+            _pedidoRepoMock.Setup(r => r.ObtenerTodosAsync(It.IsAny<CancellationToken>())).ReturnsAsync([pedido]);
+            _clienteRepoMock.Setup(r => r.ObtenerPorCodigoAsync("SVC7320", It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new Cliente { CodCliente = "SVC7320", NomCliente = "AGROPECUARIA S.A." });
+
+            // Act
+            var result = await _pedidoService.ObtenerPorNumeroParaUsuarioAsync("230075", "Vendedor", "SVAARTEAGA", null, "SVAARTEAGA", CancellationToken.None);
+
+            // Assert
+            Assert.True(result.Success);
+            Assert.NotNull(result.Data);
+            Assert.Equal("AGROPECUARIA S.A.", result.Data!.Encabezado.NomCliente);
+            Assert.Equal(2, result.Data.Encabezado.CantidadItems);
+            Assert.Equal(2, result.Data.Detalle.Count);
+        }
+
+        [Fact]
+        public async Task CrearPedidoAsync_AceptaSkuOFallbackGuid_YRespetaTpagoYBodega()
+        {
+            // Arrange
+            var prodGuid = Guid.NewGuid();
+            var cliente = new Cliente { CodCliente = "SVC7320", NomCliente = "AGROPECUARIA S.A.", Ciudad = "SAN SALVADOR", HOLD = 0, INACTIVE = 0 };
+            var prodSku = new Producto { Id = Guid.NewGuid(), Codigo = "SKU-100", Nombre = "Fertilizante", Activo = true, Stock = 50, Precio = 12.50m, Bodega = "CENTRAL" };
+            var prodByGuid = new Producto { Id = prodGuid, Codigo = "SKU-200", Nombre = "Herbicida", Activo = true, Stock = 20, Precio = 8.00m, Bodega = "ORIENTAL" };
+
+            _clienteRepoMock.Setup(r => r.ObtenerPorCodigoAsync("SVC7320", It.IsAny<CancellationToken>())).ReturnsAsync(cliente);
+            _productoRepoMock.Setup(r => r.ObtenerPorCodigoAsync("SKU-100", It.IsAny<CancellationToken>())).ReturnsAsync(prodSku);
+            _productoRepoMock.Setup(r => r.ObtenerPorCodigoAsync(prodGuid.ToString(), It.IsAny<CancellationToken>())).ReturnsAsync((Producto?)null);
+            _productoRepoMock.Setup(r => r.ObtenerPorIdAsync(prodGuid, It.IsAny<CancellationToken>())).ReturnsAsync(prodByGuid);
+            _pedidoRepoMock.Setup(r => r.ObtenerSiguienteCorrelativoAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync("230078");
+            _pedidoRepoMock.Setup(r => r.CrearAsync(It.IsAny<Pedido>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync((Pedido p, CancellationToken _) => p);
+
+            var request = new CrearPedidoDto
+            {
+                CodCliente = "SVC7320",
+                Tpago = "CREDITO 30 DIAS",
+                Detalles =
+                [
+                    new CrearPedidoDetalleDto { CodProducto = "SKU-100", Cantidad = 2, Bodega = "PLAGUNA" },
+                    new CrearPedidoDetalleDto { CodProducto = prodGuid.ToString(), Cantidad = 3 }
+                ]
+            };
+
+            // Act
+            var result = await _pedidoService.CrearPedidoAsync(request, "SVAARTEAGA", CancellationToken.None);
+
+            // Assert
+            Assert.True(result.Success);
+            Assert.NotNull(result.Data);
+            Assert.Equal("AGROPECUARIA S.A.", result.Data!.Encabezado.NomCliente);
+            Assert.Equal("CREDITO 30 DIAS", result.Data.Encabezado.Tpago);
+            Assert.Equal(2, result.Data.Encabezado.CantidadItems);
+            Assert.Equal("PLAGUNA", result.Data.Detalle[0].Bodega);
+            Assert.Equal("SKU-200", result.Data.Detalle[1].CodProducto);
+            Assert.Equal("ORIENTAL", result.Data.Detalle[1].Bodega);
+        }
+
+        [Fact]
+        public async Task CrearPedidoAsync_PrecioIgualOMayorAlBase_ApruebaDirectamenteSinCrearAprobacion()
+        {
+            // Arrange
+            var aprobacionRepo = new Mock<IAprobacionRepository>();
+            var service = new PedidoService(
+                _pedidoRepoMock.Object,
+                _clienteRepoMock.Object,
+                _productoRepoMock.Object,
+                aprobacionRepository: aprobacionRepo.Object);
+
+            var cliente = new Cliente { CodCliente = "SVC7320", NomCliente = "AGROPECUARIA S.A.", Ciudad = "SAN SALVADOR", HOLD = 0, INACTIVE = 0 };
+            var producto = new Producto { Id = Guid.NewGuid(), Codigo = "SKU-100", Nombre = "Fertilizante", Activo = true, Stock = 50, Precio = 12.50m, Bodega = "CENTRAL" };
+
+            _clienteRepoMock.Setup(r => r.ObtenerPorCodigoAsync("SVC7320", It.IsAny<CancellationToken>())).ReturnsAsync(cliente);
+            _productoRepoMock.Setup(r => r.ObtenerPorCodigoAsync("SKU-100", It.IsAny<CancellationToken>())).ReturnsAsync(producto);
+            _pedidoRepoMock.Setup(r => r.ObtenerSiguienteCorrelativoAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync("230079");
+            _pedidoRepoMock.Setup(r => r.CrearAsync(It.IsAny<Pedido>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync((Pedido p, CancellationToken _) => p);
+
+            var request = new CrearPedidoDto
+            {
+                CodCliente = "SVC7320",
+                Detalles = [new CrearPedidoDetalleDto { CodProducto = "SKU-100", Cantidad = 2, PrecioUnitario = 12.50m }]
+            };
+
+            // Act
+            var result = await service.CrearPedidoAsync(request, "SVAARTEAGA", CancellationToken.None);
+
+            // Assert
+            Assert.True(result.Success);
+            Assert.NotNull(result.Data);
+            Assert.Equal(OrderStatus.Approved, result.Data!.Encabezado.Status);
+            Assert.Equal("Aprobado", result.Data.Encabezado.Estatus);
+            aprobacionRepo.Verify(
+                x => x.CrearAsync(It.IsAny<Aprobacion>(), It.IsAny<CancellationToken>()),
+                Times.Never);
+        }
+
+        [Fact]
+        public async Task CrearPedidoAsync_PrecioMenorAlBase_QuedaPendienteYCreaAprobacionGerencial()
+        {
+            // Arrange
+            var aprobacionRepo = new Mock<IAprobacionRepository>();
+            var service = new PedidoService(
+                _pedidoRepoMock.Object,
+                _clienteRepoMock.Object,
+                _productoRepoMock.Object,
+                aprobacionRepository: aprobacionRepo.Object);
+
+            var cliente = new Cliente { CodCliente = "GTC1001", NomCliente = "FINCA GUATE", Ciudad = "GUATEMALA", HOLD = 0, INACTIVE = 0 };
+            var producto = new Producto { Id = Guid.NewGuid(), Codigo = "SKU-100", Nombre = "Fertilizante", Activo = true, Stock = 50, Precio = 20.00m, Bodega = "CENTRAL" };
+
+            _clienteRepoMock.Setup(r => r.ObtenerPorCodigoAsync("GTC1001", It.IsAny<CancellationToken>())).ReturnsAsync(cliente);
+            _productoRepoMock.Setup(r => r.ObtenerPorCodigoAsync("SKU-100", It.IsAny<CancellationToken>())).ReturnsAsync(producto);
+            _pedidoRepoMock.Setup(r => r.ObtenerSiguienteCorrelativoAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync("114155");
+            _pedidoRepoMock.Setup(r => r.CrearAsync(It.IsAny<Pedido>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync((Pedido p, CancellationToken _) => p);
+
+            var request = new CrearPedidoDto
+            {
+                CodCliente = "GTC1001",
+                Detalles = [new CrearPedidoDetalleDto { CodProducto = "SKU-100", Cantidad = 3, PrecioUnitario = 18.00m }]
+            };
+
+            // Act
+            var result = await service.CrearPedidoAsync(request, "GTARODAS", CancellationToken.None);
+
+            // Assert
+            Assert.True(result.Success);
+            Assert.NotNull(result.Data);
+            Assert.Equal(OrderStatus.PendingApproval, result.Data!.Encabezado.Status);
+            Assert.Equal("Pendiente", result.Data.Encabezado.Estatus);
+            Assert.Equal("GT", result.Data.Encabezado.Pais);
+            aprobacionRepo.Verify(
+                x => x.CrearAsync(
+                    It.Is<Aprobacion>(a =>
+                        a.Motivo.Contains("debajo del precio base", StringComparison.OrdinalIgnoreCase) &&
+                        a.Detalles != null &&
+                        a.Detalles.Contains("SKU-100", StringComparison.OrdinalIgnoreCase)),
+                    It.IsAny<CancellationToken>()),
+                Times.Once);
         }
     }
 }

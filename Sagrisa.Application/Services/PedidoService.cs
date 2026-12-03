@@ -28,15 +28,21 @@ public class PedidoService : IPedidoService
     public async Task<ApiResponse<IReadOnlyCollection<PedidoEncabezadoDto>>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
     {
         var pedidos = await _pedidoRepository.ObtenerTodosAsync(cancellationToken);
-        return ApiResponse<IReadOnlyCollection<PedidoEncabezadoDto>>.Ok(pedidos.Select(MapToEncabezadoDto).ToList());
+        var clienteNames = await ObtenerMapaNombresClientesAsync(cancellationToken);
+        return ApiResponse<IReadOnlyCollection<PedidoEncabezadoDto>>.Ok(
+            pedidos.Select(p => MapToEncabezadoDto(p, ObtenerNombreCliente(clienteNames, p.CodCliente))).ToList());
     }
 
     public async Task<ApiResponse<PagedResult<PedidoEncabezadoDto>>> ObtenerPaginadoAsync(PaginationFilter filter, string? codVendedor = null, string? codCliente = null, CancellationToken cancellationToken = default)
     {
         var paged = await _pedidoRepository.ObtenerPaginadoAsync(filter.PageNumber, filter.PageSize, codVendedor, codCliente, cancellationToken);
+        var clienteNames = await ObtenerMapaNombresClientesAsync(cancellationToken);
         return ApiResponse<PagedResult<PedidoEncabezadoDto>>.Ok(new PagedResult<PedidoEncabezadoDto>
         {
-            Items = paged.Items.Select(MapToEncabezadoDto).ToList(), PageNumber = paged.PageNumber, PageSize = paged.PageSize, TotalCount = paged.TotalCount
+            Items = paged.Items.Select(p => MapToEncabezadoDto(p, ObtenerNombreCliente(clienteNames, p.CodCliente))).ToList(),
+            PageNumber = paged.PageNumber,
+            PageSize = paged.PageSize,
+            TotalCount = paged.TotalCount
         });
     }
 
@@ -44,7 +50,9 @@ public class PedidoService : IPedidoService
     {
         if (string.IsNullOrWhiteSpace(numero)) return ApiResponse<PedidoDetalladoResponseDto>.Fail("El número de pedido es obligatorio.");
         var pedido = await _pedidoRepository.ObtenerPorNumeroAsync(numero.Trim(), cancellationToken);
-        return pedido is null ? ApiResponse<PedidoDetalladoResponseDto>.Fail($"Pedido '{numero}' no encontrado.") : ApiResponse<PedidoDetalladoResponseDto>.Ok(MapToDetalladoResponseDto(pedido));
+        if (pedido is null) return ApiResponse<PedidoDetalladoResponseDto>.Fail($"Pedido '{numero}' no encontrado.");
+        var cliente = await _clienteRepository.ObtenerPorCodigoAsync(pedido.CodCliente, cancellationToken);
+        return ApiResponse<PedidoDetalladoResponseDto>.Ok(MapToDetalladoResponseDto(pedido, cliente?.NomCliente));
     }
 
     public async Task<ApiResponse<PedidoDetalladoResponseDto>> CrearPedidoAsync(CrearPedidoDto request, string? codVendedorAuth = null, CancellationToken cancellationToken = default)
@@ -59,7 +67,10 @@ public class PedidoService : IPedidoService
         {
             var existing = await _pedidoRepository.ObtenerPorIdAsync(request.Id.Value, cancellationToken);
             if (existing is not null)
-                return ApiResponse<PedidoDetalladoResponseDto>.Ok(MapToDetalladoResponseDto(existing), "El pedido ya estaba registrado.");
+            {
+                var existingClient = await _clienteRepository.ObtenerPorCodigoAsync(existing.CodCliente, cancellationToken);
+                return ApiResponse<PedidoDetalladoResponseDto>.Ok(MapToDetalladoResponseDto(existing, existingClient?.NomCliente), "El pedido ya estaba registrado.");
+            }
         }
 
         var cliente = await _clienteRepository.ObtenerPorCodigoAsync(request.CodCliente.Trim(), cancellationToken);
@@ -75,15 +86,31 @@ public class PedidoService : IPedidoService
         var pedidoId = request.Id.GetValueOrDefault(Guid.NewGuid());
         var correlativo = await _pedidoRepository.ObtenerSiguienteCorrelativoAsync(cliente.Ciudad, cancellationToken);
         var detalles = new List<PedidoDetalle>();
+        var lineasBajoPrecioBase = new List<string>();
         decimal totalCalculado = 0m;
 
         foreach (var item in request.Detalles)
         {
-            var producto = await _productoRepository.ObtenerPorCodigoAsync(item.CodProducto.Trim(), cancellationToken);
+            var prodKey = item.CodProducto.Trim();
+            var producto = await _productoRepository.ObtenerPorCodigoAsync(prodKey, cancellationToken);
+            if (producto is null && Guid.TryParse(prodKey, out var prodGuid))
+            {
+                producto = await _productoRepository.ObtenerPorIdAsync(prodGuid, cancellationToken);
+            }
             if (producto is null) return ApiResponse<PedidoDetalladoResponseDto>.Fail($"El producto '{item.CodProducto}' no existe en el catálogo.");
             if (!producto.Activo) return ApiResponse<PedidoDetalladoResponseDto>.Fail($"El producto '{producto.Nombre}' ({producto.Codigo}) está inactivo/descontinuado.");
             if (item.Cantidad > producto.Stock) return ApiResponse<PedidoDetalladoResponseDto>.Fail($"El producto '{producto.Nombre}' no tiene inventario suficiente. Disponible: {producto.Stock}.");
-            var precioUnitario = item.PrecioUnitario is > 0 ? item.PrecioUnitario.Value : producto.Precio;
+
+            var precioBase = decimal.Round(producto.Precio, 2, MidpointRounding.AwayFromZero);
+            var precioUnitario = item.PrecioUnitario is > 0
+                ? decimal.Round(item.PrecioUnitario.Value, 2, MidpointRounding.AwayFromZero)
+                : precioBase;
+            if (precioBase > 0m && precioUnitario < precioBase)
+            {
+                var descuentoPct = decimal.Round(((precioBase - precioUnitario) / precioBase) * 100m, 1, MidpointRounding.AwayFromZero);
+                lineasBajoPrecioBase.Add($"{producto.Codigo}: Base ${precioBase:0.00} -> ${precioUnitario:0.00} (-{descuentoPct:0.0}%)");
+            }
+
             var precioTotal = decimal.Round(item.Cantidad * precioUnitario, 2, MidpointRounding.AwayFromZero);
             totalCalculado += precioTotal;
             detalles.Add(new PedidoDetalle
@@ -95,21 +122,41 @@ public class PedidoService : IPedidoService
             });
         }
 
+        var requiereAprobacion = lineasBajoPrecioBase.Count > 0;
+        var paisCliente = cliente.CodCliente.StartsWith("GT", StringComparison.OrdinalIgnoreCase) ? "GT" : "SV";
         var now = DateTime.UtcNow;
         var nuevoPedido = new Pedido
         {
             Id = pedidoId, NumPedido = correlativo, CodCliente = cliente.CodCliente, CodVendedor = vendedor,
             Tpago = FirstNonEmpty(request.Tpago) ?? "Contado", FechaPedido = now, FechaEntrega = NormalizeDeliveryDate(request.FechaEntrega) ?? now.AddDays(2),
-            PlazoEntregaPedido = 2, Observacion = request.Observacion ?? string.Empty, TotalPedido = totalCalculado, Pais = "SV",
+            PlazoEntregaPedido = 2, Observacion = request.Observacion ?? string.Empty, TotalPedido = totalCalculado, Pais = paisCliente,
             DireccionEntrega = request.DireccionEntrega ?? cliente.Direccion, Latitud = request.Latitud, Longitud = request.Longitud,
-            Status = OrderStatus.PendingApproval, EstCorr = "A", FechHoraInsert = now, Origen = "PWA", Estatus = "Pendiente",
+            Status = requiereAprobacion ? OrderStatus.PendingApproval : OrderStatus.Approved,
+            EstCorr = "A", FechHoraInsert = now, Origen = "PWA",
+            Estatus = requiereAprobacion ? "Pendiente" : "Aprobado",
             CreatedAt = now, UpdatedAt = now, Detalles = detalles
         };
 
         var creado = await _pedidoRepository.CrearAsync(nuevoPedido, cancellationToken);
-        if (_aprobacionRepository is not null)
-            await _aprobacionRepository.CrearAsync(new Aprobacion { NumPedido = creado.NumPedido, CodCliente = creado.CodCliente, CodVendedor = creado.CodVendedor, Monto = creado.TotalPedido, Motivo = "Pedido pendiente de aprobación", Detalles = $"{creado.Detalles.Count} línea(s) de pedido", Estado = "pending", CreatedAt = now }, cancellationToken);
-        return ApiResponse<PedidoDetalladoResponseDto>.Ok(MapToDetalladoResponseDto(creado), "Pedido registrado exitosamente.");
+        if (requiereAprobacion && _aprobacionRepository is not null)
+        {
+            await _aprobacionRepository.CrearAsync(new Aprobacion
+            {
+                NumPedido = creado.NumPedido,
+                CodCliente = creado.CodCliente,
+                CodVendedor = creado.CodVendedor,
+                Monto = creado.TotalPedido,
+                Motivo = "Venta por debajo del precio base",
+                Detalles = string.Join(" | ", lineasBajoPrecioBase),
+                Estado = "pending",
+                CreatedAt = now
+            }, cancellationToken);
+        }
+
+        var message = requiereAprobacion
+            ? "Pedido registrado y enviado a autorización gerencial por precio debajo del precio base."
+            : "Pedido registrado exitosamente.";
+        return ApiResponse<PedidoDetalladoResponseDto>.Ok(MapToDetalladoResponseDto(creado, cliente.NomCliente), message);
     }
 
     public async Task<ApiResponse<PagedResult<PedidoEncabezadoDto>>> ObtenerPaginadoParaUsuarioAsync(PaginationFilter filter, string? rol, string? dui, Guid? userId, string? codVendedor, string? codCliente, CancellationToken cancellationToken = default)
@@ -125,21 +172,24 @@ public class PedidoService : IPedidoService
                 pedidos = pedidos.Where(x => string.Equals(x.CodCliente, codCliente.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
         }
 
+        var clienteNames = await ObtenerMapaNombresClientesAsync(cancellationToken);
+
         if (!string.IsNullOrWhiteSpace(filter.Query))
         {
             var value = filter.Query.Trim();
             pedidos = pedidos.Where(x => x.NumPedido.Contains(value, StringComparison.OrdinalIgnoreCase)
                 || x.CodCliente.Contains(value, StringComparison.OrdinalIgnoreCase)
+                || (ObtenerNombreCliente(clienteNames, x.CodCliente)?.Contains(value, StringComparison.OrdinalIgnoreCase) ?? false)
                 || x.CodVendedor.Contains(value, StringComparison.OrdinalIgnoreCase)
                 || x.Estatus.Contains(value, StringComparison.OrdinalIgnoreCase)).ToList();
         }
 
         var page = Math.Max(1, filter.PageNumber);
-        var size = Math.Clamp(filter.PageSize, 1, 100);
+        var size = Math.Clamp(filter.PageSize, 1, 500);
         var list = pedidos.OrderByDescending(x => x.FechaPedido).ToList();
         return ApiResponse<PagedResult<PedidoEncabezadoDto>>.Ok(new PagedResult<PedidoEncabezadoDto>
         {
-            Items = list.Skip((page - 1) * size).Take(size).Select(MapToEncabezadoDto).ToList(),
+            Items = list.Skip((page - 1) * size).Take(size).Select(p => MapToEncabezadoDto(p, ObtenerNombreCliente(clienteNames, p.CodCliente))).ToList(),
             PageNumber = page,
             PageSize = size,
             TotalCount = list.Count
@@ -152,9 +202,11 @@ public class PedidoService : IPedidoService
         var pedido = await _pedidoRepository.ObtenerPorNumeroAsync(numero.Trim(), cancellationToken);
         if (pedido is null) return ApiResponse<PedidoDetalladoResponseDto>.Fail($"Pedido '{numero}' no encontrado.");
         var allowed = await ObtenerAlcanceAsync(rol, dui, userId, codVendedor, cancellationToken);
-        return allowed.Any(x => x.Id == pedido.Id)
-            ? ApiResponse<PedidoDetalladoResponseDto>.Ok(MapToDetalladoResponseDto(pedido))
-            : ApiResponse<PedidoDetalladoResponseDto>.Fail("El pedido no pertenece al alcance del usuario.");
+        if (!allowed.Any(x => x.Id == pedido.Id))
+            return ApiResponse<PedidoDetalladoResponseDto>.Fail("El pedido no pertenece al alcance del usuario.");
+
+        var cliente = await _clienteRepository.ObtenerPorCodigoAsync(pedido.CodCliente, cancellationToken);
+        return ApiResponse<PedidoDetalladoResponseDto>.Ok(MapToDetalladoResponseDto(pedido, cliente?.NomCliente));
     }
 
     private async Task<IReadOnlyCollection<Pedido>> ObtenerAlcanceAsync(string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken)
@@ -195,7 +247,19 @@ public class PedidoService : IPedidoService
         };
     }
 
+    private async Task<Dictionary<string, string>> ObtenerMapaNombresClientesAsync(CancellationToken cancellationToken)
+    {
+        var allClientes = await _clienteRepository.ObtenerTodosAsync(cancellationToken) ?? [];
+        return allClientes
+            .Where(c => !string.IsNullOrWhiteSpace(c.CodCliente) && !string.IsNullOrWhiteSpace(c.NomCliente))
+            .GroupBy(c => c.CodCliente.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First().NomCliente, StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static string? ObtenerNombreCliente(IReadOnlyDictionary<string, string> clienteNames, string? codCliente)
+        => !string.IsNullOrWhiteSpace(codCliente) && clienteNames.TryGetValue(codCliente.Trim(), out var nom) ? nom : null;
+
     private static string? FirstNonEmpty(params string?[] values) => values.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x))?.Trim();
-    private static PedidoEncabezadoDto MapToEncabezadoDto(Pedido p) => new() { Id = p.Id, NumPedido = p.NumPedido, CodCliente = p.CodCliente, CodVendedor = p.CodVendedor, Tpago = p.Tpago, FechaPedido = p.FechaPedido.ToString("yyyy-MM-dd HH:mm:ss"), FechaEntrega = p.FechaEntrega?.ToString("yyyy-MM-dd"), PlazoEntregaPedido = p.PlazoEntregaPedido, Observacion = p.Observacion, TotalPedido = p.TotalPedido, Pais = p.Pais, IdDireccion = p.IdDireccion, DireccionEntrega = p.DireccionEntrega, Latitud = p.Latitud, Longitud = p.Longitud, Status = p.Status, IsSynced = p.IsSynced, EstCorr = p.EstCorr, FechHoraInsert = p.FechHoraInsert, Origen = p.Origen, IdBac = p.IdBac, IdClieCaf = p.IdClieCaf, EstadoBac = p.EstadoBac, OrderCaf = p.OrderCaf, Estatus = p.Estatus, NumFactura = p.NumFactura, ErrCorreo = p.ErrCorreo };
-    private static PedidoDetalladoResponseDto MapToDetalladoResponseDto(Pedido p) => new() { Encabezado = MapToEncabezadoDto(p), Detalle = p.Detalles.Select(d => new PedidoDetalladoDto { Id = d.Id, OrderId = d.OrderId ?? p.Id, NumPedido = d.NumPedido, CodCliente = d.CodCliente, CodProducto = d.CodProducto, NomProducto = d.NomProducto, Presentacion = d.Presentacion, Cantidad = d.Cantidad, PrecioUnitario = d.PrecioUnitario, PrecioTotal = d.PrecioTotal, CodVendedor = d.CodVendedor, Bodega = d.Bodega, Origen = d.Origen }).ToList() };
+    private static PedidoEncabezadoDto MapToEncabezadoDto(Pedido p, string? nomCliente = null) => new() { Id = p.Id, NumPedido = p.NumPedido, CodCliente = p.CodCliente, NomCliente = string.IsNullOrWhiteSpace(nomCliente) ? p.CodCliente : nomCliente.Trim(), CodVendedor = p.CodVendedor, Tpago = p.Tpago, FechaPedido = p.FechaPedido.ToString("yyyy-MM-dd HH:mm:ss"), FechaEntrega = p.FechaEntrega?.ToString("yyyy-MM-dd"), PlazoEntregaPedido = p.PlazoEntregaPedido, Observacion = p.Observacion, TotalPedido = p.TotalPedido, Pais = p.Pais, IdDireccion = p.IdDireccion, DireccionEntrega = p.DireccionEntrega, Latitud = p.Latitud, Longitud = p.Longitud, Status = p.Status, IsSynced = p.IsSynced, EstCorr = p.EstCorr, FechHoraInsert = p.FechHoraInsert, Origen = p.Origen, IdBac = p.IdBac, IdClieCaf = p.IdClieCaf, EstadoBac = p.EstadoBac, OrderCaf = p.OrderCaf, Estatus = p.Estatus, NumFactura = p.NumFactura, ErrCorreo = p.ErrCorreo, CantidadItems = p.Detalles?.Count ?? 0 };
+    private static PedidoDetalladoResponseDto MapToDetalladoResponseDto(Pedido p, string? nomCliente = null) => new() { Encabezado = MapToEncabezadoDto(p, nomCliente), Detalle = p.Detalles.Select(d => new PedidoDetalladoDto { Id = d.Id, OrderId = d.OrderId ?? p.Id, NumPedido = d.NumPedido, CodCliente = d.CodCliente, CodProducto = d.CodProducto, NomProducto = d.NomProducto, Presentacion = d.Presentacion, Cantidad = d.Cantidad, PrecioUnitario = d.PrecioUnitario, PrecioTotal = d.PrecioTotal, CodVendedor = d.CodVendedor, Bodega = d.Bodega, Origen = d.Origen }).ToList() };
 }
