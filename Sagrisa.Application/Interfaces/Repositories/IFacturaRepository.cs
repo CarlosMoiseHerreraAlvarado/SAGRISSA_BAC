@@ -8,6 +8,7 @@ namespace Sagrisa.Application.Interfaces.Repositories
     {
         Task<IReadOnlyCollection<Factura>> ObtenerTodosAsync(CancellationToken cancellationToken = default);
         Task<PagedResult<Factura>> ObtenerPaginadoAsync(int pageNumber, int pageSize, string? codCliente, CancellationToken cancellationToken = default);
+        Task<PagedResult<Factura>> ObtenerPorClientesAsync(IReadOnlyCollection<string> codClientes, int pageNumber = 1, int pageSize = 500, CancellationToken cancellationToken = default);
         Task<Factura?> ObtenerPorNumeroAsync(string numFactura, CancellationToken cancellationToken = default);
         Task<Factura?> ObtenerPorIdAsync(Guid id, CancellationToken cancellationToken = default);
         Task<bool> AplicarPagoAsync(Guid facturaId, decimal monto, CancellationToken cancellationToken = default);

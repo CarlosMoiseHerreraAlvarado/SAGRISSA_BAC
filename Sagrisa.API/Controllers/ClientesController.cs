@@ -7,7 +7,7 @@ using Sagrisa.Domain.Common;
 
 namespace Sagrisa.API.Controllers
 {
-    [Authorize]
+    [Authorize(Roles = "Cliente,cliente,Vendedor,vendedor,Supervisor,supervisor,Gerente,gerente,Director,director,Admin,admin")]
     [Route("api/[controller]")]
     public class ClientesController : SagrisaBaseController
     {

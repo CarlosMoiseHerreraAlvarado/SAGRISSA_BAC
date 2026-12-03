@@ -1,12 +1,16 @@
 using System.Security.Claims;
 using System.Text.Json;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Moq;
 using Sagrisa.API.Controllers;
 using Sagrisa.Application.DTOs.Common;
+using Sagrisa.Application.DTOs.Productos;
 using Sagrisa.Application.Interfaces.Repositories;
+using Sagrisa.Application.Interfaces.Services;
 using Sagrisa.Application.Services;
+using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
 using Sagrisa.Domain.Enums;
 
@@ -43,12 +47,20 @@ public sealed class GerenteIsolationTests
     [Fact]
     public async Task FacturasController_GerenteAgricola_SoloVeFacturasDeSuDivision()
     {
+        var allFacturas = new[]
+        {
+            new Factura { Id = Guid.NewGuid(), NumFactura = "FAC-AGR", CodCliente = "CLI-AGR", TotalFactura = 100m, Saldo = 50m },
+            new Factura { Id = Guid.NewGuid(), NumFactura = "FAC-VET", CodCliente = "CLI-VET", TotalFactura = 200m, Saldo = 200m }
+        };
         var facturaRepo = new Mock<IFacturaRepository>();
-        facturaRepo.Setup(x => x.ObtenerTodosAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync([
-                new Factura { Id = Guid.NewGuid(), NumFactura = "FAC-AGR", CodCliente = "CLI-AGR", TotalFactura = 100m, Saldo = 50m },
-                new Factura { Id = Guid.NewGuid(), NumFactura = "FAC-VET", CodCliente = "CLI-VET", TotalFactura = 200m, Saldo = 200m }
-            ]);
+        facturaRepo.Setup(x => x.ObtenerPorClientesAsync(It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IReadOnlyCollection<string> codes, int page, int size, CancellationToken _) => new PagedResult<Factura>
+            {
+                Items = allFacturas.Where(f => codes.Contains(f.CodCliente)).ToList(),
+                PageNumber = page,
+                PageSize = size,
+                TotalCount = allFacturas.Count(f => codes.Contains(f.CodCliente))
+            });
 
         var clienteRepo = new Mock<IClienteRepository>();
         clienteRepo.Setup(x => x.ObtenerTodosAsync(It.IsAny<CancellationToken>())).ReturnsAsync(SampleCustomers);
@@ -159,5 +171,51 @@ public sealed class GerenteIsolationTests
         Assert.NotNull(result.Data);
         Assert.Single(result.Data!.Items);
         Assert.Equal("PED-AGR", result.Data.Items.First().NumPedido);
+    }
+
+    [Fact]
+    public async Task ProductosController_Promotor_OcultaPreciosEnRespuesta()
+    {
+        var productoService = new Mock<IProductoService>();
+        productoService.Setup(x => x.ObtenerPaginadoAsync(It.IsAny<PaginationFilter>(), It.IsAny<string?>(), It.IsAny<bool?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(ApiResponse<PagedResult<ProductoDto>>.Ok(new PagedResult<ProductoDto>
+            {
+                Items = [new ProductoDto { Codigo = "SKU-1", Nombre = "Fertilizante", Precio = 45.50m, Stock = 10 }],
+                PageNumber = 1,
+                PageSize = 20,
+                TotalCount = 1
+            }));
+
+        var controller = new ProductosController(productoService.Object)
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Role, "Promotor")], "test"))
+                }
+            }
+        };
+
+        var result = await controller.ObtenerPaginado();
+        var ok = Assert.IsType<OkObjectResult>(result);
+        var response = Assert.IsType<ApiResponse<PagedResult<ProductoDto>>>(ok.Value);
+        Assert.Equal(0m, response.Data!.Items.First().Precio);
+    }
+
+    [Theory]
+    [InlineData(typeof(ClientesController))]
+    [InlineData(typeof(FacturasController))]
+    [InlineData(typeof(CobrosController))]
+    [InlineData(typeof(AccountsController))]
+    public void ControladoresSensibles_ExcluyenRolPromotor(Type controllerType)
+    {
+        var auth = controllerType.GetCustomAttributes(typeof(AuthorizeAttribute), true)
+            .Cast<AuthorizeAttribute>()
+            .FirstOrDefault();
+
+        Assert.NotNull(auth);
+        Assert.False(string.IsNullOrWhiteSpace(auth!.Roles));
+        Assert.DoesNotContain("Promotor", auth.Roles!, StringComparison.OrdinalIgnoreCase);
     }
 }

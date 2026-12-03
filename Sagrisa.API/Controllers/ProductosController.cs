@@ -33,6 +33,13 @@ namespace Sagrisa.API.Controllers
         {
             var filter = new PaginationFilter(pageNumber, pageSize, query);
             var result = await _productoService.ObtenerPaginadoAsync(filter, familia, soloActivos, cancellationToken);
+            if (result.Success && result.Data is not null && IsPromotor())
+            {
+                foreach (var item in result.Data.Items)
+                {
+                    item.Precio = 0m;
+                }
+            }
             return HandleResponse(result);
         }
 
@@ -45,8 +52,14 @@ namespace Sagrisa.API.Controllers
         public async Task<IActionResult> ObtenerPorCodigo(string codigo, CancellationToken cancellationToken)
         {
             var result = await _productoService.ObtenerPorCodigoAsync(codigo, cancellationToken);
+            if (result.Success && result.Data is not null && IsPromotor())
+            {
+                result.Data.Precio = 0m;
+            }
             return HandleResponse(result);
         }
+
+        private bool IsPromotor() => string.Equals(CurrentUserRole, "Promotor", StringComparison.OrdinalIgnoreCase);
         [HttpPost]
         [Authorize(Roles = "Admin,Gerente")]
         public async Task<IActionResult> Crear([FromBody] ProductoUpsertDto request, CancellationToken cancellationToken)

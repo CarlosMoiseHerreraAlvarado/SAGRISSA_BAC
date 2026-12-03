@@ -66,6 +66,29 @@ namespace Sagrisa.Infrastructure.Repositories
             });
         }
 
+        public Task<PagedResult<Factura>> ObtenerPorClientesAsync(IReadOnlyCollection<string> codClientes, int pageNumber = 1, int pageSize = 500, CancellationToken cancellationToken = default)
+        {
+            if (codClientes is null || codClientes.Count == 0)
+            {
+                return Task.FromResult(new PagedResult<Factura> { Items = [], PageNumber = pageNumber, PageSize = pageSize, TotalCount = 0 });
+            }
+
+            var set = codClientes.Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var queryable = _facturas.Where(f => set.Contains(f.CodCliente));
+            var page = Math.Max(1, pageNumber);
+            var size = Math.Clamp(pageSize, 1, 500);
+            var totalCount = queryable.Count();
+            var items = queryable.OrderByDescending(f => f.FechaEmision).Skip((page - 1) * size).Take(size).ToList();
+
+            return Task.FromResult(new PagedResult<Factura>
+            {
+                Items = items,
+                PageNumber = page,
+                PageSize = size,
+                TotalCount = totalCount
+            });
+        }
+
         public Task<Factura?> ObtenerPorNumeroAsync(string numFactura, CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(numFactura)) return Task.FromResult<Factura?>(null);

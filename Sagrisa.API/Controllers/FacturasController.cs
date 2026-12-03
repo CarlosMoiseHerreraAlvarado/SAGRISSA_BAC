@@ -8,7 +8,7 @@ using System.Text;
 
 namespace Sagrisa.API.Controllers;
 
-[Authorize]
+[Authorize(Roles = "Cliente,cliente,Vendedor,vendedor,Supervisor,supervisor,Gerente,gerente,Director,director,Admin,admin")]
 [Route("api/invoices")]
 public sealed class FacturasController(
     IFacturaRepository facturaRepository,
@@ -20,10 +20,33 @@ public sealed class FacturasController(
     public async Task<IActionResult> Obtener([FromQuery] int pageNumber = 1, [FromQuery] int pageSize = 200, [FromQuery] string? codCliente = null, CancellationToken cancellationToken = default)
     {
         var allowed = await GetAllowedCustomerCodes(cancellationToken);
-        var items = (await facturaRepository.ObtenerTodosAsync(cancellationToken)).Where(x => allowed is null || allowed.Contains(x.CodCliente));
-        if (!string.IsNullOrWhiteSpace(codCliente)) items = items.Where(x => x.CodCliente.Equals(codCliente.Trim(), StringComparison.OrdinalIgnoreCase));
+        var page = Math.Max(1, pageNumber);
         var size = Math.Clamp(pageSize, 1, 500);
-        var data = items.OrderByDescending(x => x.FechaEmision).Skip((Math.Max(1, pageNumber) - 1) * size).Take(size).Select(MapSummary).ToList();
+
+        IReadOnlyCollection<Factura> items;
+        if (!string.IsNullOrWhiteSpace(codCliente))
+        {
+            var trimmed = codCliente.Trim();
+            if (allowed is not null && !allowed.Contains(trimmed))
+            {
+                return Ok(new { success = true, message = "Facturas obtenidas.", data = Array.Empty<object>() });
+            }
+            items = (await facturaRepository.ObtenerPaginadoAsync(page, size, trimmed, cancellationToken)).Items;
+        }
+        else if (allowed is null)
+        {
+            items = (await facturaRepository.ObtenerPaginadoAsync(page, size, null, cancellationToken)).Items;
+        }
+        else if (allowed.Count == 0)
+        {
+            items = [];
+        }
+        else
+        {
+            items = (await facturaRepository.ObtenerPorClientesAsync(allowed, page, size, cancellationToken)).Items;
+        }
+
+        var data = items.Select(MapSummary).ToList();
         return Ok(new { success = true, message = "Facturas obtenidas.", data });
     }
 

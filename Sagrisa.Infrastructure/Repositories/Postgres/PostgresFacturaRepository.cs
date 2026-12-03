@@ -34,6 +34,42 @@ public sealed class PostgresFacturaRepository(SagrisaDbContext db) : IFacturaRep
         };
     }
 
+    public async Task<PagedResult<Factura>> ObtenerPorClientesAsync(IReadOnlyCollection<string> codClientes, int pageNumber = 1, int pageSize = 500, CancellationToken cancellationToken = default)
+    {
+        var page = Math.Max(1, pageNumber);
+        var size = Math.Clamp(pageSize, 1, 500);
+        if (codClientes is null || codClientes.Count == 0)
+        {
+            return new PagedResult<Factura> { Items = [], PageNumber = page, PageSize = size, TotalCount = 0 };
+        }
+
+        var normalized = codClientes
+            .Where(c => !string.IsNullOrWhiteSpace(c))
+            .Select(c => c.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (normalized.Count == 0)
+        {
+            return new PagedResult<Factura> { Items = [], PageNumber = page, PageSize = size, TotalCount = 0 };
+        }
+
+        var source = db.Facturas.AsNoTracking().Where(x => normalized.Contains(x.CodCliente));
+        var total = await source.CountAsync(cancellationToken);
+        var items = await source.OrderByDescending(x => x.FechaEmision)
+            .Skip((page - 1) * size)
+            .Take(size)
+            .ToListAsync(cancellationToken);
+
+        return new PagedResult<Factura>
+        {
+            Items = items,
+            PageNumber = page,
+            PageSize = size,
+            TotalCount = total
+        };
+    }
+
     public Task<Factura?> ObtenerPorNumeroAsync(string numFactura, CancellationToken cancellationToken = default)
         => db.Facturas.AsNoTracking().FirstOrDefaultAsync(x => x.NumFactura == numFactura.Trim(), cancellationToken);
 

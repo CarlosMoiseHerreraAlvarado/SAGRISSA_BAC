@@ -7,7 +7,7 @@ using System.Globalization;
 
 namespace Sagrisa.API.Controllers;
 
-[Authorize]
+[Authorize(Roles = "Cliente,cliente,Vendedor,vendedor,Supervisor,supervisor,Gerente,gerente,Director,director,Admin,admin")]
 public sealed class CobrosController(
     ICobroRepository cobroRepository,
     IFacturaRepository facturaRepository,

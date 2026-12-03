@@ -7,7 +7,7 @@ using System.Text;
 
 namespace Sagrisa.API.Controllers;
 
-[Authorize]
+[Authorize(Roles = "Cliente,cliente,Vendedor,vendedor,Supervisor,supervisor,Gerente,gerente,Director,director,Admin,admin")]
 [Route("api/accounts/me")]
 public sealed class AccountsController(
     IFacturaRepository facturaRepository,
@@ -38,12 +38,15 @@ public sealed class AccountsController(
         {
             facturas = (await facturaRepository.ObtenerPaginadoAsync(1, 500, scope.SingleCustomerCode, cancellationToken)).Items;
         }
+        else if (scope.CustomerCodes is not null)
+        {
+            facturas = scope.CustomerCodes.Count == 0
+                ? []
+                : (await facturaRepository.ObtenerPorClientesAsync(scope.CustomerCodes, 1, 500, cancellationToken))?.Items ?? [];
+        }
         else
         {
-            var all = (await facturaRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
-            facturas = scope.CustomerCodes is null
-                ? all
-                : all.Where(x => scope.CustomerCodes.Contains(x.CodCliente)).ToList();
+            facturas = (await facturaRepository.ObtenerPaginadoAsync(1, 500, null, cancellationToken))?.Items ?? [];
         }
         var today = DateTime.UtcNow.Date;
         var data = facturas.Where(x => x.Saldo > 0 && x.FechaVencimiento.Date < today).Select(x => { var days = (today - x.FechaVencimiento.Date).Days; return new { id = x.Id, number = x.NumFactura, customerName = x.CodCliente, amount = x.Saldo, daysOverdue = days, status = days > 60 ? "critical" : "warning" }; }).ToList();
@@ -112,10 +115,20 @@ public sealed class AccountsController(
         }
         else if (customerCodes is not null)
         {
-            facturas = ((await facturaRepository.ObtenerTodosAsync(cancellationToken)) ?? []).Where(x => customerCodes.Contains(x.CodCliente)).ToList();
-            pedidos = ((await pedidoRepository.ObtenerTodosAsync(cancellationToken)) ?? []).Where(x => customerCodes.Contains(x.CodCliente)).ToList();
-            creditLine = ((await clienteRepository.ObtenerTodosAsync(cancellationToken)) ?? []).Where(x => customerCodes.Contains(x.CodCliente)).Sum(x => x.MontoCredito);
-            pagos = ((await cobroRepository.ObtenerTodosAsync(cancellationToken)) ?? []).Where(x => customerCodes.Contains(x.CodCliente) && x.Status == PaymentStatus.Applied).OrderByDescending(x => x.CreatedAt).ToList();
+            if (customerCodes.Count == 0)
+            {
+                facturas = [];
+                pedidos = [];
+                creditLine = 0;
+                pagos = [];
+            }
+            else
+            {
+                facturas = (await facturaRepository.ObtenerPorClientesAsync(customerCodes, 1, 500, cancellationToken))?.Items ?? [];
+                pedidos = ((await pedidoRepository.ObtenerTodosAsync(cancellationToken)) ?? []).Where(x => customerCodes.Contains(x.CodCliente)).ToList();
+                creditLine = ((await clienteRepository.ObtenerTodosAsync(cancellationToken)) ?? []).Where(x => customerCodes.Contains(x.CodCliente)).Sum(x => x.MontoCredito);
+                pagos = ((await cobroRepository.ObtenerTodosAsync(cancellationToken)) ?? []).Where(x => customerCodes.Contains(x.CodCliente) && x.Status == PaymentStatus.Applied).OrderByDescending(x => x.CreatedAt).ToList();
+            }
         }
         else
         {

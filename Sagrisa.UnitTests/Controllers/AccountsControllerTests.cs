@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Mvc;
 using Moq;
 using Sagrisa.API.Controllers;
 using Sagrisa.Application.Interfaces.Repositories;
+using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
 using Sagrisa.Domain.Enums;
 
@@ -18,9 +19,18 @@ public sealed class AccountsControllerTests
         IEnumerable<Cliente> clientes,
         IEnumerable<Factura>? facturas = null)
     {
+        var facturaList = facturas?.ToList() ?? [];
         var facturaRepo = new Mock<IFacturaRepository>();
         facturaRepo.Setup(x => x.ObtenerTodosAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(facturas?.ToList() ?? []);
+            .ReturnsAsync(facturaList);
+        facturaRepo.Setup(x => x.ObtenerPorClientesAsync(It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IReadOnlyCollection<string> codes, int page, int size, CancellationToken _) => new PagedResult<Factura>
+            {
+                Items = facturaList.Where(f => codes.Contains(f.CodCliente)).ToList(),
+                PageNumber = page,
+                PageSize = size,
+                TotalCount = facturaList.Count(f => codes.Contains(f.CodCliente))
+            });
 
         var pedidoRepo = new Mock<IPedidoRepository>();
         pedidoRepo.Setup(x => x.ObtenerTodosAsync(It.IsAny<CancellationToken>()))
