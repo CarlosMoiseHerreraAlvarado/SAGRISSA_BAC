@@ -1,11 +1,11 @@
-using Microsoft.EntityFrameworkCore;
+﻿using Microsoft.EntityFrameworkCore;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Entities;
 using Sagrisa.Infrastructure.Persistence;
 
-namespace Sagrisa.Infrastructure.Repositories.Postgres;
+namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
-public sealed class PostgresWebhookEventRepository(SagrisaDbContext db) : IWebhookEventRepository
+public sealed class SqlServerWebhookEventRepository(SagrisaDbContext db) : IWebhookEventRepository
 {
     public async Task<WebhookEvent> IniciarAsync(string source, string eventKey, string eventType, string payload, CancellationToken cancellationToken = default)
     {
@@ -55,3 +55,4 @@ public sealed class PostgresWebhookEventRepository(SagrisaDbContext db) : IWebho
         await db.SaveChangesAsync(cancellationToken);
     }
 }
+

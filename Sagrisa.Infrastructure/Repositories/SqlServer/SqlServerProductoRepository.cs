@@ -1,12 +1,12 @@
-using Microsoft.EntityFrameworkCore;
+﻿using Microsoft.EntityFrameworkCore;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
 using Sagrisa.Infrastructure.Persistence;
 
-namespace Sagrisa.Infrastructure.Repositories.Postgres;
+namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
-public sealed class PostgresProductoRepository(SagrisaDbContext db) : IProductoRepository
+public sealed class SqlServerProductoRepository(SagrisaDbContext db) : IProductoRepository
 {
     public Task<IReadOnlyCollection<Producto>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
         => ObtenerQuery().OrderBy(x => x.Nombre).ToListAsync(cancellationToken)
@@ -82,3 +82,4 @@ public sealed class PostgresProductoRepository(SagrisaDbContext db) : IProductoR
     }
     private IQueryable<Producto> ObtenerQuery() => db.Productos.AsNoTracking();
 }
+

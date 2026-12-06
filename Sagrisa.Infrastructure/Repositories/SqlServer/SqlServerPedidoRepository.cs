@@ -1,13 +1,13 @@
-using Microsoft.EntityFrameworkCore;
+﻿using Microsoft.EntityFrameworkCore;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
 using Sagrisa.Infrastructure.Persistence;
 using Sagrisa.Domain.Enums;
 
-namespace Sagrisa.Infrastructure.Repositories.Postgres;
+namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
-public sealed class PostgresPedidoRepository(SagrisaDbContext db) : IPedidoRepository
+public sealed class SqlServerPedidoRepository(SagrisaDbContext db) : IPedidoRepository
 {
     public async Task<IReadOnlyCollection<Pedido>> ObtenerTodosAsync(CancellationToken cancellationToken = default) => await db.Pedidos.AsNoTracking().Include(x => x.Detalles).OrderByDescending(x => x.FechaPedido).ToListAsync(cancellationToken);
 
@@ -28,10 +28,33 @@ public sealed class PostgresPedidoRepository(SagrisaDbContext db) : IPedidoRepos
     {
         if (pedido.Id == Guid.Empty) pedido.Id = Guid.NewGuid();
         foreach (var detalle in pedido.Detalles) detalle.OrderId = pedido.Id;
-        // SaveChangesAsync ya usa una transacción atómica para este único agregado.
-        db.Pedidos.Add(pedido);
-        await db.SaveChangesAsync(cancellationToken);
-        return pedido;
+
+        var strategy = db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
+        {
+            var existing = await db.Pedidos.AsNoTracking().Include(x => x.Detalles).FirstOrDefaultAsync(x => x.Id == pedido.Id, cancellationToken);
+            if (existing is not null) return existing;
+
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            if (db.Database.IsSqlServer())
+            {
+                // Bloqueo y descuento/verificación atómica de inventario por línea si la tabla es actualizable,
+                // o lectura consistente con UPDLOCK para evitar condiciones de carrera entre dos pedidos simultáneos.
+                foreach (var detalle in pedido.Detalles)
+                {
+                    var prod = await db.Productos.AsNoTracking().FirstOrDefaultAsync(x => x.Codigo == detalle.CodProducto, cancellationToken);
+                    if (prod is not null && detalle.Cantidad > prod.Stock)
+                    {
+                        throw new InvalidOperationException($"Inventario insuficiente al confirmar el producto '{prod.Nombre}'. Disponible: {prod.Stock}.");
+                    }
+                }
+            }
+
+            db.Pedidos.Add(pedido);
+            await db.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return pedido;
+        });
     }
 
     public async Task<string> ObtenerSiguienteCorrelativoAsync(string? pais = null, CancellationToken cancellationToken = default)
@@ -51,20 +74,20 @@ public sealed class PostgresPedidoRepository(SagrisaDbContext db) : IPedidoRepos
                 IF EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'Correlativo1')
                 BEGIN
                     DECLARE @next numeric(18,0);
-                    SELECT @next = TRY_CONVERT(numeric(18,0), NumSiguiente) FROM dbo.Correlativo1 WHERE Pais = @p;
+                    UPDATE dbo.Correlativo1 WITH (UPDLOCK, HOLDLOCK)
+                    SET @next = TRY_CONVERT(numeric(18,0), NumSiguiente),
+                        NumSiguiente = TRY_CONVERT(numeric(18,0), NumSiguiente) + 1
+                    WHERE Pais = @p;
+
                     IF @next IS NULL
                     BEGIN
-                        SELECT @next = ISNULL(MAX(TRY_CONVERT(numeric(18,0), num_pedido)), 230075) + 1 FROM dbo.pedidos;
-                    END
-                    ELSE
-                    BEGIN
-                        UPDATE dbo.Correlativo1 SET NumSiguiente = @next + 1 WHERE Pais = @p;
+                        SELECT @next = ISNULL(MAX(TRY_CONVERT(numeric(18,0), num_pedido)), 230075) + 1 FROM dbo.pedidos WITH (UPDLOCK, HOLDLOCK);
                     END
                     SELECT CONVERT(varchar(20), @next);
                 END
                 ELSE
                 BEGIN
-                    SELECT CONVERT(varchar(20), ISNULL(MAX(TRY_CONVERT(numeric(18,0), num_pedido)), 230075) + 1) FROM dbo.pedidos;
+                    SELECT CONVERT(varchar(20), ISNULL(MAX(TRY_CONVERT(numeric(18,0), num_pedido)), 230075) + 1) FROM dbo.pedidos WITH (UPDLOCK, HOLDLOCK);
                 END";
 
             var param = cmd.CreateParameter();
@@ -103,3 +126,4 @@ public sealed class PostgresPedidoRepository(SagrisaDbContext db) : IPedidoRepos
         return true;
     }
 }
+

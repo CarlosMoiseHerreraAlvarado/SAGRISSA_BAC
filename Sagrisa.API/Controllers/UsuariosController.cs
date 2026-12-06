@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Sagrisa.Application.Common;
 using Sagrisa.Application.DTOs.Auth;
 using Sagrisa.Application.DTOs.Common;
 using Sagrisa.Application.Interfaces.Repositories;
@@ -18,10 +19,6 @@ namespace Sagrisa.API.Controllers
             _usuarioRepository = usuarioRepository;
         }
 
-        /// <summary>
-        /// Obtiene el listado de usuarios administrativos y operativos (Protegido por Rol).
-        /// Nunca expone PINs ni credenciales de seguridad.
-        /// </summary>
         [HttpGet]
         [ProducesResponseType(typeof(ApiResponse<PagedResult<UserProfileDto>>), StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status401Unauthorized)]
@@ -32,23 +29,42 @@ namespace Sagrisa.API.Controllers
             [FromQuery] string? query = null,
             CancellationToken cancellationToken = default)
         {
-            var paged = await _usuarioRepository.ObtenerPaginadoAsync(pageNumber, pageSize, query, cancellationToken);
+            var page = Math.Max(1, pageNumber);
+            var size = Math.Clamp(pageSize, 1, 200);
 
-            var dtos = paged.Items.Select(u => new UserProfileDto
+            if (DivisionScopeHelper.IsDivisionManager(CurrentUserRole))
             {
-                Id = u.Id,
-                Dui = u.Dui,
-                Nombre = u.Nombre,
-                Division = u.Division,
-                Pais = u.Pais,
-                CodVendedor = u.CodVendedor,
-                Cargo = u.Cargo,
-                Email = u.Email,
-                DocPersonal = u.DocPersonal,
-                Rol = u.Rol,
-                IsActive = u.IsActive,
-                IsOfflineCapable = u.IsOfflineCapable
-            }).ToList();
+                var allUsers = (await _usuarioRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
+                var hasDiv = !string.IsNullOrWhiteSpace(CurrentUserDivision);
+                var hasDui = !string.IsNullOrWhiteSpace(CurrentUserDui);
+                var filtered = (!hasDiv && !hasDui)
+                    ? []
+                    : allUsers.Where(u =>
+                        (hasDiv && DivisionScopeHelper.MatchAreaOrDivision(u.Division, CurrentUserDivision)) ||
+                        (hasDui && string.Equals(u.GerenciadoPor, CurrentUserDui, StringComparison.OrdinalIgnoreCase)));
+
+                if (!string.IsNullOrWhiteSpace(query))
+                {
+                    var q = query.Trim();
+                    filtered = filtered.Where(u =>
+                        (u.Nombre?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                        (u.Dui?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                        (u.CodVendedor?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false));
+                }
+
+                var scopedList = filtered.OrderBy(u => u.Nombre).ToList();
+                var scopedDtos = scopedList.Skip((page - 1) * size).Take(size).Select(MapProfile).ToList();
+                return Ok(ApiResponse<PagedResult<UserProfileDto>>.Ok(new PagedResult<UserProfileDto>
+                {
+                    Items = scopedDtos,
+                    PageNumber = page,
+                    PageSize = size,
+                    TotalCount = scopedList.Count
+                }));
+            }
+
+            var paged = await _usuarioRepository.ObtenerPaginadoAsync(page, size, query, cancellationToken);
+            var dtos = paged.Items.Select(MapProfile).ToList();
 
             var result = new PagedResult<UserProfileDto>
             {
@@ -61,9 +77,6 @@ namespace Sagrisa.API.Controllers
             return Ok(ApiResponse<PagedResult<UserProfileDto>>.Ok(result));
         }
 
-        /// <summary>
-        /// Obtiene el perfil de un usuario por su DUI.
-        /// </summary>
         [HttpGet("{dui}")]
         [ProducesResponseType(typeof(ApiResponse<UserProfileDto>), StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status404NotFound)]
@@ -75,23 +88,30 @@ namespace Sagrisa.API.Controllers
                 return NotFound(ApiResponse<UserProfileDto>.Fail($"Usuario con DUI '{dui}' no encontrado."));
             }
 
-            var dto = new UserProfileDto
+            if (DivisionScopeHelper.IsDivisionManager(CurrentUserRole))
             {
-                Id = usuario.Id,
-                Dui = usuario.Dui,
-                Nombre = usuario.Nombre,
-                Division = usuario.Division,
-                Pais = usuario.Pais,
-                CodVendedor = usuario.CodVendedor,
-                Cargo = usuario.Cargo,
-                Email = usuario.Email,
-                DocPersonal = usuario.DocPersonal,
-                Rol = usuario.Rol,
-                IsActive = usuario.IsActive,
-                IsOfflineCapable = usuario.IsOfflineCapable
-            };
+                var allowed = (!string.IsNullOrWhiteSpace(CurrentUserDivision) && DivisionScopeHelper.MatchAreaOrDivision(usuario.Division, CurrentUserDivision)) ||
+                              (!string.IsNullOrWhiteSpace(CurrentUserDui) && string.Equals(usuario.GerenciadoPor, CurrentUserDui, StringComparison.OrdinalIgnoreCase));
+                if (!allowed) return Forbid();
+            }
 
-            return Ok(ApiResponse<UserProfileDto>.Ok(dto));
+            return Ok(ApiResponse<UserProfileDto>.Ok(MapProfile(usuario)));
         }
+
+        private static UserProfileDto MapProfile(Sagrisa.Domain.Entities.Usuario u) => new()
+        {
+            Id = u.Id,
+            Dui = u.Dui,
+            Nombre = u.Nombre,
+            Division = u.Division,
+            Pais = u.Pais,
+            CodVendedor = u.CodVendedor,
+            Cargo = u.Cargo,
+            Email = u.Email,
+            DocPersonal = u.DocPersonal,
+            Rol = u.Rol,
+            IsActive = u.IsActive,
+            IsOfflineCapable = u.IsOfflineCapable
+        };
     }
 }

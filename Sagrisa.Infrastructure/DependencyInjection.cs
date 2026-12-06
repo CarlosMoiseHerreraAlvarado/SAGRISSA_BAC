@@ -8,7 +8,7 @@ using Sagrisa.Application.Services;
 using Sagrisa.Infrastructure.Configuration;
 using Sagrisa.Infrastructure.Persistence;
 using Sagrisa.Infrastructure.Repositories;
-using Sagrisa.Infrastructure.Repositories.Postgres;
+using Sagrisa.Infrastructure.Repositories.SqlServer;
 using Sagrisa.Infrastructure.Security;
 
 namespace Sagrisa.Infrastructure
@@ -19,27 +19,11 @@ namespace Sagrisa.Infrastructure
             this IServiceCollection services,
             IConfiguration configuration)
         {
-            // Opciones de configuracion
             services.Configure<JwtSettings>(configuration.GetSection(JwtSettings.SectionName));
             var databaseProvider = configuration["Database:Provider"] ?? "SqlServer";
             if (string.Equals(databaseProvider, "InMemory", StringComparison.OrdinalIgnoreCase))
             {
                 RegisterInMemoryRepositories(services);
-            }
-            else if (string.Equals(databaseProvider, "Postgres", StringComparison.OrdinalIgnoreCase))
-            {
-                var connectionString = configuration.GetConnectionString("Postgres");
-                if (string.IsNullOrWhiteSpace(connectionString))
-                {
-                    throw new InvalidOperationException(
-                        "Falta ConnectionStrings:Postgres. Configure la cadena de conexión de PostgreSQL antes de iniciar la API.");
-                }
-
-                services.AddDbContext<SagrisaDbContext>(options =>
-                    options.UseNpgsql(connectionString, postgres =>
-                        postgres.EnableRetryOnFailure(3, TimeSpan.FromSeconds(5), null)));
-
-                RegisterEfRepositories(services);
             }
             else if (string.Equals(databaseProvider, "SqlServer", StringComparison.OrdinalIgnoreCase))
             {
@@ -54,19 +38,17 @@ namespace Sagrisa.Infrastructure
                     options.UseSqlServer(connectionString, sql =>
                         sql.EnableRetryOnFailure(3, TimeSpan.FromSeconds(5), null)));
 
-                RegisterEfRepositories(services);
+                RegisterSqlServerRepositories(services);
             }
             else
             {
                 throw new InvalidOperationException(
-                    $"Proveedor de base de datos no soportado: '{databaseProvider}'. Use SqlServer, Postgres o InMemory.");
+                    $"Proveedor de base de datos no soportado: '{databaseProvider}'. Solo se admite SqlServer (o InMemory para pruebas).");
             }
 
-            // Servicios de Seguridad
             services.AddSingleton<IPasswordHasher, PasswordHasher>();
             services.AddScoped<IJwtTokenGenerator, JwtTokenGenerator>();
 
-            // Servicios de Aplicacion
             services.AddScoped<IAuthService, AuthService>();
             services.AddScoped<IClienteService, ClienteService>();
             services.AddScoped<IProductoService, ProductoService>();
@@ -89,18 +71,18 @@ namespace Sagrisa.Infrastructure
             services.AddScoped<IMetaRepository, EmptyMetaRepository>();
         }
 
-        private static void RegisterEfRepositories(IServiceCollection services)
+        private static void RegisterSqlServerRepositories(IServiceCollection services)
         {
-            services.AddScoped<IUsuarioRepository, PostgresUsuarioRepository>();
-            services.AddScoped<IClienteRepository, PostgresClienteRepository>();
-            services.AddScoped<IProductoRepository, PostgresProductoRepository>();
-            services.AddScoped<IPedidoRepository, PostgresPedidoRepository>();
-            services.AddScoped<IFacturaRepository, PostgresFacturaRepository>();
-            services.AddScoped<ICobroRepository, PostgresCobroRepository>();
-            services.AddScoped<IAprobacionRepository, PostgresAprobacionRepository>();
-            services.AddScoped<IAuditEventRepository, PostgresAuditEventRepository>();
-            services.AddScoped<IWebhookEventRepository, PostgresWebhookEventRepository>();
-            services.AddScoped<IMetaRepository, PostgresMetaRepository>();
+            services.AddScoped<IUsuarioRepository, SqlServerUsuarioRepository>();
+            services.AddScoped<IClienteRepository, SqlServerClienteRepository>();
+            services.AddScoped<IProductoRepository, SqlServerProductoRepository>();
+            services.AddScoped<IPedidoRepository, SqlServerPedidoRepository>();
+            services.AddScoped<IFacturaRepository, SqlServerFacturaRepository>();
+            services.AddScoped<ICobroRepository, SqlServerCobroRepository>();
+            services.AddScoped<IAprobacionRepository, SqlServerAprobacionRepository>();
+            services.AddScoped<IAuditEventRepository, SqlServerAuditEventRepository>();
+            services.AddScoped<IWebhookEventRepository, SqlServerWebhookEventRepository>();
+            services.AddScoped<IMetaRepository, SqlServerMetaRepository>();
         }
     }
 }

@@ -1,4 +1,4 @@
-using Microsoft.EntityFrameworkCore;
+﻿using Microsoft.EntityFrameworkCore;
 using Sagrisa.Application.DTOs.Facturas;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
@@ -6,9 +6,9 @@ using Sagrisa.Domain.Entities;
 using Sagrisa.Domain.Enums;
 using Sagrisa.Infrastructure.Persistence;
 
-namespace Sagrisa.Infrastructure.Repositories.Postgres;
+namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
-public sealed class PostgresFacturaRepository(SagrisaDbContext db) : IFacturaRepository
+public sealed class SqlServerFacturaRepository(SagrisaDbContext db) : IFacturaRepository
 {
     public async Task<IReadOnlyCollection<Factura>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
         => await db.Facturas.AsNoTracking().OrderByDescending(x => x.FechaEmision).ToListAsync(cancellationToken);
@@ -82,17 +82,7 @@ public sealed class PostgresFacturaRepository(SagrisaDbContext db) : IFacturaRep
         return await strategy.ExecuteAsync(async () =>
         {
             await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-            Factura? factura;
-            if (db.Database.IsSqlServer())
-            {
-                factura = await db.Facturas.FirstOrDefaultAsync(x => x.Id == facturaId, cancellationToken);
-            }
-            else
-            {
-                factura = await db.Facturas
-                    .FromSqlInterpolated($"select * from sagrisa.facturas where id = {facturaId} for update")
-                    .SingleOrDefaultAsync(cancellationToken);
-            }
+            var factura = await db.Facturas.FirstOrDefaultAsync(x => x.Id == facturaId, cancellationToken);
 
             if (factura is null)
             {
@@ -141,3 +131,4 @@ WHERE Documento = @doc;";
         return list;
     }
 }
+

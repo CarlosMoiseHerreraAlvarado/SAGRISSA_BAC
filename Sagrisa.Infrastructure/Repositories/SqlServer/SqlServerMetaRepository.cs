@@ -1,11 +1,11 @@
-using Microsoft.EntityFrameworkCore;
+﻿using Microsoft.EntityFrameworkCore;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Entities;
 using Sagrisa.Infrastructure.Persistence;
 
-namespace Sagrisa.Infrastructure.Repositories.Postgres;
+namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
-public sealed class PostgresMetaRepository(SagrisaDbContext db) : IMetaRepository
+public sealed class SqlServerMetaRepository(SagrisaDbContext db) : IMetaRepository
 {
     public async Task<IReadOnlyCollection<MetaComercial>> ObtenerAsync(
         DateTime periodoInicio,
@@ -17,3 +17,4 @@ public sealed class PostgresMetaRepository(SagrisaDbContext db) : IMetaRepositor
             .ThenBy(x => x.VendedorCodigo)
             .ToListAsync(cancellationToken);
 }
+

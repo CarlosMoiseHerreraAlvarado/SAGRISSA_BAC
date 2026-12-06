@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Sagrisa.Application.DTOs.Auth;
 using Sagrisa.Application.Interfaces.Services;
 using Sagrisa.Domain.Common;
@@ -21,6 +22,7 @@ namespace Sagrisa.API.Controllers
         /// </summary>
         [HttpPost("login")]
         [AllowAnonymous]
+        [EnableRateLimiting("auth")]
         [ProducesResponseType(typeof(ApiResponse<LoginResponse>), StatusCodes.Status200OK)]
         [ProducesResponseType(typeof(ApiResponse<LoginResponse>), StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(typeof(ApiResponse<LoginResponse>), StatusCodes.Status400BadRequest)]
@@ -65,6 +67,7 @@ namespace Sagrisa.API.Controllers
         /// </summary>
         [HttpPost("change-pin")]
         [Authorize]
+        [EnableRateLimiting("auth")]
         [ProducesResponseType(typeof(ApiResponse), StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         public async Task<IActionResult> ChangePin([FromBody] ChangePinRequest request, CancellationToken cancellationToken)

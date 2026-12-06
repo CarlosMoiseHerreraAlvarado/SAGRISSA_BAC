@@ -1,6 +1,8 @@
 using System.Text;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
 using Sagrisa.API.Middlewares;
@@ -28,9 +30,8 @@ if (builder.Environment.IsProduction())
         throw new InvalidOperationException("JwtSettings:Issuer y JwtSettings:Audience son obligatorios en producción.");
     if (string.Equals(databaseProvider, "InMemory", StringComparison.OrdinalIgnoreCase))
         throw new InvalidOperationException("La API no puede usar Database:Provider=InMemory en producción.");
-    if (!string.Equals(databaseProvider, "SqlServer", StringComparison.OrdinalIgnoreCase) &&
-        !string.Equals(databaseProvider, "Postgres", StringComparison.OrdinalIgnoreCase))
-        throw new InvalidOperationException("Producción requiere Database:Provider=SqlServer o Postgres.");
+    if (!string.Equals(databaseProvider, "SqlServer", StringComparison.OrdinalIgnoreCase))
+        throw new InvalidOperationException("Producción requiere Database:Provider=SqlServer.");
 }
 var key = Encoding.UTF8.GetBytes(jwtSettings.SecretKey);
 
@@ -76,10 +77,41 @@ builder.Services.AddCors(options =>
     });
 });
 
-// 5. Health check de base de datos activa (SQL Server / PostgreSQL).
+// 5. Health check de SQL Server y Rate Limiting nativo (.NET 8).
 var healthChecks = builder.Services.AddHealthChecks();
 if (!string.Equals(databaseProvider, "InMemory", StringComparison.OrdinalIgnoreCase))
     healthChecks.AddCheck<DatabaseHealthCheck>("database");
+
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("auth", httpContext =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown-ip",
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 20,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0,
+                AutoReplenishment = true
+            }));
+
+    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
+    {
+        var key = httpContext.User.Identity?.Name
+            ?? httpContext.Connection.RemoteIpAddress?.ToString()
+            ?? "anonymous";
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: key,
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 240,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0,
+                AutoReplenishment = true
+            });
+    });
+});
 
 // 6. Swagger con soporte de Authorization Bearer Token
 builder.Services.AddEndpointsApiExplorer();
@@ -136,8 +168,9 @@ app.UseSwaggerUI(c =>
     c.RoutePrefix = string.Empty;
 });
 
-// 10. CORS
+// 10. CORS y Control de Tráfico (Rate Limiting)
 app.UseCors();
+app.UseRateLimiter();
 
 // 11. Autenticacion y Autorizacion
 app.UseAuthentication();

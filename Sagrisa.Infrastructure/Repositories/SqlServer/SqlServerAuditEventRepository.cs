@@ -1,10 +1,10 @@
-using Sagrisa.Application.Interfaces.Repositories;
+﻿using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Entities;
 using Sagrisa.Infrastructure.Persistence;
 
-namespace Sagrisa.Infrastructure.Repositories.Postgres;
+namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
-public sealed class PostgresAuditEventRepository(SagrisaDbContext db) : IAuditEventRepository
+public sealed class SqlServerAuditEventRepository(SagrisaDbContext db) : IAuditEventRepository
 {
     public async Task RegistrarAsync(AuditEvent auditEvent, CancellationToken cancellationToken = default)
     {
@@ -12,3 +12,4 @@ public sealed class PostgresAuditEventRepository(SagrisaDbContext db) : IAuditEv
         await db.SaveChangesAsync(cancellationToken);
     }
 }
+

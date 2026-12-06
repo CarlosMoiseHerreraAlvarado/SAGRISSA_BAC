@@ -1,12 +1,12 @@
-using Microsoft.EntityFrameworkCore;
+﻿using Microsoft.EntityFrameworkCore;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
 using Sagrisa.Infrastructure.Persistence;
 
-namespace Sagrisa.Infrastructure.Repositories.Postgres;
+namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
-public sealed class PostgresUsuarioRepository(SagrisaDbContext db) : IUsuarioRepository
+public sealed class SqlServerUsuarioRepository(SagrisaDbContext db) : IUsuarioRepository
 {
     public async Task<IReadOnlyCollection<Usuario>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
         => await db.Usuarios.AsNoTracking().OrderBy(x => x.Nombre).ToListAsync(cancellationToken);
@@ -68,3 +68,4 @@ public sealed class PostgresUsuarioRepository(SagrisaDbContext db) : IUsuarioRep
         return usuario;
     }
 }
+

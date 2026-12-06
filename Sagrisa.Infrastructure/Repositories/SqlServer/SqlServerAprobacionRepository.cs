@@ -1,11 +1,11 @@
-using Microsoft.EntityFrameworkCore;
+﻿using Microsoft.EntityFrameworkCore;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Entities;
 using Sagrisa.Infrastructure.Persistence;
 
-namespace Sagrisa.Infrastructure.Repositories.Postgres;
+namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
-public sealed class PostgresAprobacionRepository(SagrisaDbContext db) : IAprobacionRepository
+public sealed class SqlServerAprobacionRepository(SagrisaDbContext db) : IAprobacionRepository
 {
     public async Task<IReadOnlyCollection<Aprobacion>> ObtenerPendientesAsync(CancellationToken cancellationToken = default)
         => await db.Aprobaciones.AsNoTracking()
@@ -36,3 +36,4 @@ public sealed class PostgresAprobacionRepository(SagrisaDbContext db) : IAprobac
         return true;
     }
 }
+

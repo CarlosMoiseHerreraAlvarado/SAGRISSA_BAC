@@ -62,6 +62,10 @@ public class PedidoService : IPedidoService
         if (request.Detalles.Any(x => string.IsNullOrWhiteSpace(x.CodProducto))) return ApiResponse<PedidoDetalladoResponseDto>.Fail("Cada línea debe indicar un producto.");
         if (request.Detalles.Any(x => x.Cantidad <= 0)) return ApiResponse<PedidoDetalladoResponseDto>.Fail("La cantidad de cada producto debe ser mayor que cero.");
         if (request.Detalles.Any(x => x.PrecioUnitario.HasValue && x.PrecioUnitario.Value < 0)) return ApiResponse<PedidoDetalladoResponseDto>.Fail("El precio unitario no puede ser negativo.");
+        if (request.Latitud.HasValue && (request.Latitud.Value < -90m || request.Latitud.Value > 90m))
+            return ApiResponse<PedidoDetalladoResponseDto>.Fail("La latitud GPS debe estar entre -90 y 90.");
+        if (request.Longitud.HasValue && (request.Longitud.Value < -180m || request.Longitud.Value > 180m))
+            return ApiResponse<PedidoDetalladoResponseDto>.Fail("La longitud GPS debe estar entre -180 y 180.");
 
         if (request.Id.HasValue)
         {

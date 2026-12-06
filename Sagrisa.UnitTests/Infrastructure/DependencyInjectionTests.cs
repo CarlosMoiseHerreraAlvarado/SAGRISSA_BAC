@@ -45,4 +45,19 @@ public sealed class DependencyInjectionTests
         var ex = Assert.Throws<InvalidOperationException>(() => services.AddInfrastructure(config));
         Assert.Contains("ConnectionStrings:SqlServer", ex.Message);
     }
+
+    [Fact]
+    public void AddInfrastructure_ProviderPostgres_RechazadoPorCompleto()
+    {
+        var services = new ServiceCollection();
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Database:Provider"] = "Postgres"
+            })
+            .Build();
+
+        var ex = Assert.Throws<InvalidOperationException>(() => services.AddInfrastructure(config));
+        Assert.Contains("SqlServer", ex.Message);
+    }
 }

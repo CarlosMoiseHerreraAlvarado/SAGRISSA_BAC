@@ -1,3 +1,4 @@
+using Sagrisa.Application.DTOs.Cobros;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
@@ -8,6 +9,8 @@ namespace Sagrisa.Infrastructure.Repositories
     public class CobroRepository : ICobroRepository
     {
         private static readonly List<Cobro> _cobros = [];
+        private static int _correlativoSeq = 3858;
+        private static readonly object _sync = new();
 
         public Task<IReadOnlyCollection<Cobro>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
         {
@@ -28,19 +31,47 @@ namespace Sagrisa.Infrastructure.Repositories
                 queryable = queryable.Where(c => string.Equals(c.CodVendedor, codVendedor.Trim(), StringComparison.OrdinalIgnoreCase));
             }
 
+            var page = Math.Max(1, pageNumber);
+            var size = Math.Clamp(pageSize, 1, 200);
             var totalCount = queryable.Count();
             var items = queryable
                 .OrderByDescending(c => c.CreatedAt)
-                .Skip((pageNumber - 1) * pageSize)
-                .Take(pageSize)
+                .Skip((page - 1) * size)
+                .Take(size)
                 .ToList();
 
             return Task.FromResult(new PagedResult<Cobro>
             {
                 Items = items,
-                PageNumber = pageNumber,
-                PageSize = pageSize,
+                PageNumber = page,
+                PageSize = size,
                 TotalCount = totalCount
+            });
+        }
+
+        public Task<PagedResult<Cobro>> ObtenerPorClientesAsync(IReadOnlyCollection<string> codClientes, int pageNumber = 1, int pageSize = 50, string? codVendedor = null, CancellationToken cancellationToken = default)
+        {
+            var page = Math.Max(1, pageNumber);
+            var size = Math.Clamp(pageSize, 1, 200);
+            if (codClientes is null || codClientes.Count == 0)
+            {
+                return Task.FromResult(new PagedResult<Cobro> { Items = [], PageNumber = page, PageSize = size, TotalCount = 0 });
+            }
+
+            var set = codClientes.Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var queryable = _cobros.Where(c => set.Contains(c.CodCliente));
+            if (!string.IsNullOrWhiteSpace(codVendedor))
+            {
+                queryable = queryable.Where(c => string.Equals(c.CodVendedor, codVendedor.Trim(), StringComparison.OrdinalIgnoreCase));
+            }
+
+            var list = queryable.OrderByDescending(c => c.CreatedAt).ToList();
+            return Task.FromResult(new PagedResult<Cobro>
+            {
+                Items = list.Skip((page - 1) * size).Take(size).ToList(),
+                PageNumber = page,
+                PageSize = size,
+                TotalCount = list.Count
             });
         }
 
@@ -50,10 +81,64 @@ namespace Sagrisa.Infrastructure.Repositories
             return Task.FromResult(cobro);
         }
 
+        public Task<Cobro?> BuscarDuplicadoAsync(Guid? id, Guid facturaId, string? referencia, CancellationToken cancellationToken = default)
+        {
+            var found = _cobros.FirstOrDefault(x =>
+                (id.HasValue && x.Id == id.Value) ||
+                (!string.IsNullOrWhiteSpace(referencia) && x.FacturaId == facturaId && string.Equals(x.Referencia, referencia.Trim(), StringComparison.OrdinalIgnoreCase)));
+            return Task.FromResult(found);
+        }
+
         public Task<Cobro> CrearAsync(Cobro cobro, CancellationToken cancellationToken = default)
         {
             _cobros.Insert(0, cobro);
             return Task.FromResult(cobro);
+        }
+
+        public Task<CalenReciboResult> RegistrarReciboAsync(CalenReciboCommand command, CancellationToken cancellationToken = default)
+        {
+            lock (_sync)
+            {
+                var existing = _cobros.FirstOrDefault(c => c.Id == command.IdempotencyId);
+                if (existing is not null)
+                {
+                    var existingCorr = ExtractCorrelativo(existing.Referencia) ?? "CI000000";
+                    var related = _cobros.Where(c => c.Referencia != null && c.Referencia.StartsWith(existingCorr, StringComparison.OrdinalIgnoreCase)).ToList();
+                    return Task.FromResult(new CalenReciboResult(existingCorr, true, related.Count > 0 ? related : [existing]));
+                }
+
+                var correlativo = $"CI{_correlativoSeq++:000000}";
+                var created = new List<Cobro>();
+                var now = DateTime.UtcNow;
+                foreach (var linea in command.Lineas)
+                {
+                    var refCompuesta = string.IsNullOrWhiteSpace(linea.CobroItem.Referencia)
+                        ? $"{correlativo}|{linea.Identificador}"
+                        : $"{correlativo}|{linea.Identificador}|{linea.CobroItem.Referencia}";
+                    if (refCompuesta.Length > 100) refCompuesta = refCompuesta[..100];
+
+                    var cobro = new Cobro
+                    {
+                        Id = linea.CobroItem.CobroId,
+                        FacturaId = linea.CobroItem.FacturaId,
+                        NumFactura = linea.NumFactura,
+                        CodCliente = command.CodCliente,
+                        CodVendedor = command.CodVendedor,
+                        Monto = linea.MontoAbono,
+                        MetodoPago = linea.CobroItem.MetodoPago,
+                        Referencia = refCompuesta,
+                        ComprobanteUrl = command.ComprobanteRutaPrincipal,
+                        FirmaUrl = command.FirmaDataUrlPrincipal,
+                        Status = PaymentStatus.Pending,
+                        Notas = command.Observaciones,
+                        CreatedAt = now
+                    };
+                    _cobros.Insert(0, cobro);
+                    created.Add(cobro);
+                }
+
+                return Task.FromResult(new CalenReciboResult(correlativo, false, created));
+            }
         }
 
         public Task<Cobro?> AplicarAsync(Guid id, CancellationToken cancellationToken = default)
@@ -70,6 +155,13 @@ namespace Sagrisa.Infrastructure.Repositories
 
             cobro.Status = status;
             return Task.FromResult(true);
+        }
+
+        private static string? ExtractCorrelativo(string? referencia)
+        {
+            if (string.IsNullOrWhiteSpace(referencia)) return null;
+            var idx = referencia.IndexOf('|');
+            return idx > 0 ? referencia[..idx].Trim() : referencia.Trim();
         }
     }
 }
