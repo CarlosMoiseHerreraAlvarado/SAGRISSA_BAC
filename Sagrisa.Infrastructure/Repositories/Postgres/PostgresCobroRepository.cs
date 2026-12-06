@@ -59,50 +59,62 @@ public sealed class PostgresCobroRepository(SagrisaDbContext db) : ICobroReposit
 
     public async Task<Cobro?> AplicarAsync(Guid id, CancellationToken cancellationToken = default)
     {
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        Cobro? cobro;
-        if (db.Database.IsSqlServer())
+        var strategy = db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
         {
-            cobro = await db.Cobros.FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
-        }
-        else
-        {
-            cobro = await db.Cobros
-                .FromSqlInterpolated($"select * from sagrisa.cobros where id = {id} for update")
-                .SingleOrDefaultAsync(cancellationToken);
-        }
-        if (cobro is null) return null;
-        if (cobro.Status == PaymentStatus.Applied)
-        {
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            Cobro? cobro;
+            if (db.Database.IsSqlServer())
+            {
+                cobro = await db.Cobros.FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
+            }
+            else
+            {
+                cobro = await db.Cobros
+                    .FromSqlInterpolated($"select * from sagrisa.cobros where id = {id} for update")
+                    .SingleOrDefaultAsync(cancellationToken);
+            }
+            if (cobro is null)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return null;
+            }
+            if (cobro.Status == PaymentStatus.Applied)
+            {
+                await transaction.CommitAsync(cancellationToken);
+                return cobro;
+            }
+
+            Factura? factura;
+            if (db.Database.IsSqlServer())
+            {
+                factura = await db.Facturas.FirstOrDefaultAsync(x => x.Id == cobro.FacturaId, cancellationToken);
+            }
+            else
+            {
+                factura = await db.Facturas
+                    .FromSqlInterpolated($"select * from sagrisa.facturas where id = {cobro.FacturaId} for update")
+                    .SingleOrDefaultAsync(cancellationToken);
+            }
+            if (factura is null || cobro.Monto <= 0 || cobro.Monto > factura.Saldo)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return null;
+            }
+
+            factura.Saldo -= cobro.Monto;
+            factura.Status = factura.Saldo == 0 ? InvoiceStatus.Paid : InvoiceStatus.Partial;
+            var cliente = await db.Clientes.FirstOrDefaultAsync(x => x.CodCliente == cobro.CodCliente, cancellationToken);
+            if (cliente is not null)
+            {
+                cliente.TotalDeuda = Math.Max(0, cliente.TotalDeuda - cobro.Monto);
+                cliente.SaldoCredito = cliente.MontoCredito - cliente.TotalDeuda;
+            }
+            cobro.Status = PaymentStatus.Applied;
+            await db.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return cobro;
-        }
-
-        Factura? factura;
-        if (db.Database.IsSqlServer())
-        {
-            factura = await db.Facturas.FirstOrDefaultAsync(x => x.Id == cobro.FacturaId, cancellationToken);
-        }
-        else
-        {
-            factura = await db.Facturas
-                .FromSqlInterpolated($"select * from sagrisa.facturas where id = {cobro.FacturaId} for update")
-                .SingleOrDefaultAsync(cancellationToken);
-        }
-        if (factura is null || cobro.Monto <= 0 || cobro.Monto > factura.Saldo) return null;
-
-        factura.Saldo -= cobro.Monto;
-        factura.Status = factura.Saldo == 0 ? InvoiceStatus.Paid : InvoiceStatus.Partial;
-        var cliente = await db.Clientes.FirstOrDefaultAsync(x => x.CodCliente == cobro.CodCliente, cancellationToken);
-        if (cliente is not null)
-        {
-            cliente.TotalDeuda = Math.Max(0, cliente.TotalDeuda - cobro.Monto);
-            cliente.SaldoCredito = cliente.MontoCredito - cliente.TotalDeuda;
-        }
-        cobro.Status = PaymentStatus.Applied;
-        await db.SaveChangesAsync(cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        return cobro;
+        });
     }
 
     public async Task<bool> ActualizarEstadoAsync(Guid id, PaymentStatus status, CancellationToken cancellationToken = default)

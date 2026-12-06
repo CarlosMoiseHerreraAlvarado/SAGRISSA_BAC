@@ -19,17 +19,18 @@ builder.Services.AddControllers();
 // 3. Configuracion de Autenticacion JWT
 var jwtSection = builder.Configuration.GetSection(JwtSettings.SectionName);
 var jwtSettings = jwtSection.Get<JwtSettings>() ?? new JwtSettings();
-var databaseProvider = builder.Configuration["Database:Provider"] ?? "Postgres";
+var databaseProvider = builder.Configuration["Database:Provider"] ?? "SqlServer";
 if (builder.Environment.IsProduction())
 {
     if (string.IsNullOrWhiteSpace(jwtSettings.SecretKey) || jwtSettings.SecretKey.Length < 32)
-        throw new InvalidOperationException("JwtSettings:SecretKey debe configurarse en Azure y tener al menos 32 caracteres.");
+        throw new InvalidOperationException("JwtSettings:SecretKey debe configurarse en producción y tener al menos 32 caracteres.");
     if (string.IsNullOrWhiteSpace(jwtSettings.Issuer) || string.IsNullOrWhiteSpace(jwtSettings.Audience))
         throw new InvalidOperationException("JwtSettings:Issuer y JwtSettings:Audience son obligatorios en producción.");
     if (string.Equals(databaseProvider, "InMemory", StringComparison.OrdinalIgnoreCase))
         throw new InvalidOperationException("La API no puede usar Database:Provider=InMemory en producción.");
-    if (!string.Equals(databaseProvider, "Postgres", StringComparison.OrdinalIgnoreCase))
-        throw new InvalidOperationException("Producción requiere Database:Provider=Postgres.");
+    if (!string.Equals(databaseProvider, "SqlServer", StringComparison.OrdinalIgnoreCase) &&
+        !string.Equals(databaseProvider, "Postgres", StringComparison.OrdinalIgnoreCase))
+        throw new InvalidOperationException("Producción requiere Database:Provider=SqlServer o Postgres.");
 }
 var key = Encoding.UTF8.GetBytes(jwtSettings.SecretKey);
 
@@ -75,9 +76,10 @@ builder.Services.AddCors(options =>
     });
 });
 
-// 5. Health check de PostgreSQL/Supabase y pruebas del prototipo.
+// 5. Health check de base de datos activa (SQL Server / PostgreSQL).
 var healthChecks = builder.Services.AddHealthChecks();
-if (!string.Equals(databaseProvider, "InMemory", StringComparison.OrdinalIgnoreCase)) healthChecks.AddCheck<PostgresHealthCheck>("postgres-database");
+if (!string.Equals(databaseProvider, "InMemory", StringComparison.OrdinalIgnoreCase))
+    healthChecks.AddCheck<DatabaseHealthCheck>("database");
 
 // 6. Swagger con soporte de Authorization Bearer Token
 builder.Services.AddEndpointsApiExplorer();
@@ -87,7 +89,7 @@ builder.Services.AddSwaggerGen(c =>
     {
         Title = "SAGRISA API",
         Version = "v1",
-        Description = "API de Integración y Servicios Comerciales SAGRISA (PWA + PostgreSQL administrado en Supabase)"
+        Description = "API de Integración y Servicios Comerciales SAGRISA (PWA + SQL Server / ERP Dynamics GP)"
     });
 
     c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme

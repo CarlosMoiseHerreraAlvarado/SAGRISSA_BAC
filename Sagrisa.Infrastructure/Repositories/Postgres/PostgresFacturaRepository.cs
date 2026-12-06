@@ -78,30 +78,34 @@ public sealed class PostgresFacturaRepository(SagrisaDbContext db) : IFacturaRep
 
     public async Task<bool> AplicarPagoAsync(Guid facturaId, decimal monto, CancellationToken cancellationToken = default)
     {
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        Factura? factura;
-        if (db.Database.IsSqlServer())
+        var strategy = db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
         {
-            factura = await db.Facturas.FirstOrDefaultAsync(x => x.Id == facturaId, cancellationToken);
-        }
-        else
-        {
-            factura = await db.Facturas
-                .FromSqlInterpolated($"select * from sagrisa.facturas where id = {facturaId} for update")
-                .SingleOrDefaultAsync(cancellationToken);
-        }
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            Factura? factura;
+            if (db.Database.IsSqlServer())
+            {
+                factura = await db.Facturas.FirstOrDefaultAsync(x => x.Id == facturaId, cancellationToken);
+            }
+            else
+            {
+                factura = await db.Facturas
+                    .FromSqlInterpolated($"select * from sagrisa.facturas where id = {facturaId} for update")
+                    .SingleOrDefaultAsync(cancellationToken);
+            }
 
-        if (factura is null)
-        {
-            await transaction.RollbackAsync(cancellationToken);
-            return false;
-        }
+            if (factura is null)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return false;
+            }
 
-        factura.Saldo = Math.Max(0, factura.Saldo - monto);
-        factura.Status = factura.Saldo == 0 ? InvoiceStatus.Paid : InvoiceStatus.Partial;
-        await db.SaveChangesAsync(cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        return true;
+            factura.Saldo = Math.Max(0, factura.Saldo - monto);
+            factura.Status = factura.Saldo == 0 ? InvoiceStatus.Paid : InvoiceStatus.Partial;
+            await db.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return true;
+        });
     }
 
     public async Task<IReadOnlyCollection<FacturaItemDto>> ObtenerItemsPorFacturaAsync(string numFactura, CancellationToken cancellationToken = default)

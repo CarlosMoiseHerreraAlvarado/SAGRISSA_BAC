@@ -21,7 +21,7 @@ namespace Sagrisa.Infrastructure
         {
             // Opciones de configuracion
             services.Configure<JwtSettings>(configuration.GetSection(JwtSettings.SectionName));
-            var databaseProvider = configuration["Database:Provider"] ?? "Postgres";
+            var databaseProvider = configuration["Database:Provider"] ?? "SqlServer";
             if (string.Equals(databaseProvider, "InMemory", StringComparison.OrdinalIgnoreCase))
             {
                 RegisterInMemoryRepositories(services);
@@ -32,14 +32,14 @@ namespace Sagrisa.Infrastructure
                 if (string.IsNullOrWhiteSpace(connectionString))
                 {
                     throw new InvalidOperationException(
-                        "Falta ConnectionStrings:Postgres. Configure la cadena SSL de Supabase antes de iniciar la API.");
+                        "Falta ConnectionStrings:Postgres. Configure la cadena de conexión de PostgreSQL antes de iniciar la API.");
                 }
 
                 services.AddDbContext<SagrisaDbContext>(options =>
                     options.UseNpgsql(connectionString, postgres =>
                         postgres.EnableRetryOnFailure(3, TimeSpan.FromSeconds(5), null)));
 
-                RegisterPostgresRepositories(services);
+                RegisterEfRepositories(services);
             }
             else if (string.Equals(databaseProvider, "SqlServer", StringComparison.OrdinalIgnoreCase))
             {
@@ -47,19 +47,19 @@ namespace Sagrisa.Infrastructure
                 if (string.IsNullOrWhiteSpace(connectionString))
                 {
                     throw new InvalidOperationException(
-                        "Falta ConnectionStrings:SqlServer. Configure la cadena de conexión local en appsettings.Development.json.");
+                        "Falta ConnectionStrings:SqlServer. Configure la cadena de conexión de SQL Server antes de iniciar la API.");
                 }
 
                 services.AddDbContext<SagrisaDbContext>(options =>
                     options.UseSqlServer(connectionString, sql =>
                         sql.EnableRetryOnFailure(3, TimeSpan.FromSeconds(5), null)));
 
-                RegisterPostgresRepositories(services);
+                RegisterEfRepositories(services);
             }
             else
             {
                 throw new InvalidOperationException(
-                    $"Proveedor de base de datos no soportado: '{databaseProvider}'. Use Postgres o InMemory únicamente para pruebas.");
+                    $"Proveedor de base de datos no soportado: '{databaseProvider}'. Use SqlServer, Postgres o InMemory.");
             }
 
             // Servicios de Seguridad
@@ -89,7 +89,7 @@ namespace Sagrisa.Infrastructure
             services.AddScoped<IMetaRepository, EmptyMetaRepository>();
         }
 
-        private static void RegisterPostgresRepositories(IServiceCollection services)
+        private static void RegisterEfRepositories(IServiceCollection services)
         {
             services.AddScoped<IUsuarioRepository, PostgresUsuarioRepository>();
             services.AddScoped<IClienteRepository, PostgresClienteRepository>();
