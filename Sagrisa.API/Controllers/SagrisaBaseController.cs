@@ -33,12 +33,12 @@ namespace Sagrisa.API.Controllers
             var users = (await usuarioRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
             if (DivisionScopeHelper.IsDivisionManager(CurrentUserRole))
             {
-                return DivisionScopeHelper.GetManagerSellerCodes(users, CurrentUserDivision, CurrentUserDui);
+                return DivisionScopeHelper.GetManagerSellerCodes(users, CurrentUserDivision, CurrentUserDui, CurrentUserCodVendedor);
             }
 
             if (DivisionScopeHelper.IsSupervisor(CurrentUserRole))
             {
-                return DivisionScopeHelper.GetSupervisorSellerCodes(users, CurrentUserDui);
+                return DivisionScopeHelper.GetSupervisorSellerCodes(users, CurrentUserDui, CurrentUserCodVendedor, CurrentUserDivision);
             }
 
             return new HashSet<string>(StringComparer.OrdinalIgnoreCase);

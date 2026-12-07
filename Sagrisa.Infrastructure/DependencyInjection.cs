@@ -10,6 +10,7 @@ using Sagrisa.Infrastructure.Persistence;
 using Sagrisa.Infrastructure.Repositories;
 using Sagrisa.Infrastructure.Repositories.SqlServer;
 using Sagrisa.Infrastructure.Security;
+using Sagrisa.Infrastructure.Services;
 
 namespace Sagrisa.Infrastructure
 {
@@ -20,6 +21,8 @@ namespace Sagrisa.Infrastructure
             IConfiguration configuration)
         {
             services.Configure<JwtSettings>(configuration.GetSection(JwtSettings.SectionName));
+            services.Configure<MicrosoftGraphSettings>(configuration.GetSection(MicrosoftGraphSettings.SectionName));
+            services.AddScoped<CorreosPendientesProcessor>();
             var databaseProvider = configuration["Database:Provider"] ?? "SqlServer";
             if (string.Equals(databaseProvider, "InMemory", StringComparison.OrdinalIgnoreCase))
             {

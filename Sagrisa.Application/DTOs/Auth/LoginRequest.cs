@@ -8,7 +8,7 @@ namespace Sagrisa.Application.DTOs.Auth
         public string Dui { get; set; } = string.Empty;
 
         [Required(ErrorMessage = "El PIN es obligatorio.")]
-        [StringLength(10, MinimumLength = 4, ErrorMessage = "El PIN debe tener entre 4 y 10 caracteres.")]
+        [StringLength(64, MinimumLength = 4, ErrorMessage = "El PIN o clave debe tener entre 4 y 64 caracteres.")]
         public string Pin { get; set; } = string.Empty;
     }
 
@@ -18,7 +18,7 @@ namespace Sagrisa.Application.DTOs.Auth
         public string PinActual { get; set; } = string.Empty;
 
         [Required(ErrorMessage = "El nuevo PIN es obligatorio.")]
-        [StringLength(10, MinimumLength = 4, ErrorMessage = "El nuevo PIN debe tener entre 4 y 10 caracteres.")]
+        [StringLength(64, MinimumLength = 4, ErrorMessage = "El nuevo PIN debe tener entre 4 y 64 caracteres.")]
         public string NuevoPin { get; set; } = string.Empty;
     }
 }

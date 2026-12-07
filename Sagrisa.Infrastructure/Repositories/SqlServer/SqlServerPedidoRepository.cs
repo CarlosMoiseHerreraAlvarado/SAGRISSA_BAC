@@ -1,4 +1,6 @@
-﻿using Microsoft.EntityFrameworkCore;
+﻿using System.Data;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
@@ -52,9 +54,142 @@ public sealed class SqlServerPedidoRepository(SagrisaDbContext db) : IPedidoRepo
 
             db.Pedidos.Add(pedido);
             await db.SaveChangesAsync(cancellationToken);
+
+            if (db.Database.IsSqlServer())
+            {
+                await ReplicarEnTablasNativasAsync(pedido, transaction.GetDbTransaction(), cancellationToken);
+            }
+
             await transaction.CommitAsync(cancellationToken);
             return pedido;
         });
+    }
+
+    private async Task ReplicarEnTablasNativasAsync(Pedido pedido, System.Data.Common.DbTransaction dbTransaction, CancellationToken cancellationToken)
+    {
+        var connection = db.Database.GetDbConnection();
+        if (connection.State != ConnectionState.Open)
+            await connection.OpenAsync(cancellationToken);
+
+        var paisNativo = NormalizarPaisNativo(pedido.Pais, pedido.CodCliente, pedido.CodVendedor);
+        var numPedidoStr = (pedido.NumPedido ?? string.Empty).Trim();
+        var numPedidoNumeric = decimal.TryParse(numPedidoStr, out var parsedNum) ? parsedNum : 0m;
+        if (numPedidoNumeric <= 0m) return;
+
+        using (var cmd = connection.CreateCommand())
+        {
+            cmd.Transaction = dbTransaction;
+            cmd.CommandText = @"
+IF OBJECT_ID('dbo.PedidoEncabezado', 'U') IS NOT NULL
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM dbo.PedidoEncabezado WHERE NumPedido = @NumPedido AND RTRIM(Pais) = @Pais)
+    BEGIN
+        INSERT INTO dbo.PedidoEncabezado (
+            NumPedido, CodCliente, CodVendedor, Tpago,
+            FechaPedido, FechaEntrega, PlazoEntregaPedido, Observacion,
+            TotalPedido, Pais, IdDireccion, EstCorr,
+            FechHoraInsert, Origen, estatus
+        )
+        VALUES (
+            @NumPedido, @CodCliente, @CodVendedor, @Tpago,
+            @FechaPedido, @FechaEntrega, @PlazoEntregaPedido, @Observacion,
+            @TotalPedido, @Pais, @IdDireccion, @EstCorr,
+            @FechHoraInsert, @Origen, @Estatus
+        );
+    END
+END";
+            AddParam(cmd, "@NumPedido", numPedidoNumeric);
+            AddParam(cmd, "@CodCliente", Trunc(pedido.CodCliente, 10));
+            AddParam(cmd, "@CodVendedor", Trunc(pedido.CodVendedor, 15));
+            AddParam(cmd, "@Tpago", Trunc(pedido.Tpago, 30));
+            AddParam(cmd, "@FechaPedido", pedido.FechaPedido);
+            AddParam(cmd, "@FechaEntrega", pedido.FechaEntrega ?? pedido.FechaPedido.AddDays(2));
+            AddParam(cmd, "@PlazoEntregaPedido", pedido.PlazoEntregaPedido > 0 ? pedido.PlazoEntregaPedido : 2);
+            AddParam(cmd, "@Observacion", Trunc(pedido.Observacion, 250));
+            AddParam(cmd, "@TotalPedido", pedido.TotalPedido);
+            AddParam(cmd, "@Pais", paisNativo);
+            AddParam(cmd, "@IdDireccion", Trunc(string.IsNullOrWhiteSpace(pedido.DireccionEntrega) ? "PRINCIPAL" : pedido.DireccionEntrega, 30));
+            AddParam(cmd, "@EstCorr", int.TryParse(pedido.EstCorr, out var ec) ? ec : (object)DBNull.Value);
+            AddParam(cmd, "@FechHoraInsert", pedido.FechHoraInsert);
+            AddParam(cmd, "@Origen", Trunc(string.IsNullOrWhiteSpace(pedido.Origen) ? "PWA" : pedido.Origen, 3));
+            AddParam(cmd, "@Estatus", Trunc(string.IsNullOrWhiteSpace(pedido.Estatus) ? "Ap" : pedido.Estatus, 2));
+            await cmd.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        if (pedido.Detalles.Count == 0) return;
+
+        bool detailAlreadyExists;
+        using (var checkCmd = connection.CreateCommand())
+        {
+            checkCmd.Transaction = dbTransaction;
+            checkCmd.CommandText = @"
+IF OBJECT_ID('dbo.PedidoDetalle', 'U') IS NOT NULL
+    SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.PedidoDetalle WHERE NumPedido = @NumPedidoStr) THEN 1 ELSE 0 END;
+ELSE
+    SELECT 1;";
+            AddParam(checkCmd, "@NumPedidoStr", Trunc(numPedidoStr, 10));
+            var existsObj = await checkCmd.ExecuteScalarAsync(cancellationToken);
+            detailAlreadyExists = existsObj != null && Convert.ToInt32(existsObj) == 1;
+        }
+
+        if (detailAlreadyExists) return;
+
+        foreach (var d in pedido.Detalles)
+        {
+            using var detCmd = connection.CreateCommand();
+            detCmd.Transaction = dbTransaction;
+            detCmd.CommandText = @"
+INSERT INTO dbo.PedidoDetalle (
+    NumPedido, CodCliente, CodProducto, NomProducto,
+    Presentacion, Cantidad, PrecioUnitario, PrecioTotal,
+    CodVendedor, Bodega, Origen
+)
+VALUES (
+    @NumPedidoStr, @CodCliente, @CodProducto, @NomProducto,
+    @Presentacion, @Cantidad, @PrecioUnitario, @PrecioTotal,
+    @CodVendedor, @Bodega, @Origen
+);";
+            AddParam(detCmd, "@NumPedidoStr", Trunc(numPedidoStr, 10));
+            AddParam(detCmd, "@CodCliente", Trunc(d.CodCliente, 10));
+            AddParam(detCmd, "@CodProducto", Trunc(d.CodProducto, 30));
+            AddParam(detCmd, "@NomProducto", Trunc(d.NomProducto, 60));
+            AddParam(detCmd, "@Presentacion", Trunc(d.Presentacion, 30));
+            AddParam(detCmd, "@Cantidad", d.Cantidad);
+            AddParam(detCmd, "@PrecioUnitario", d.PrecioUnitario);
+            AddParam(detCmd, "@PrecioTotal", d.PrecioTotal);
+            AddParam(detCmd, "@CodVendedor", Trunc(d.CodVendedor, 15));
+            AddParam(detCmd, "@Bodega", Trunc(d.Bodega, 30));
+            AddParam(detCmd, "@Origen", Trunc(string.IsNullOrWhiteSpace(d.Origen) ? "PWA" : d.Origen, 3));
+            await detCmd.ExecuteNonQueryAsync(cancellationToken);
+        }
+    }
+
+    private static string NormalizarPaisNativo(string? pais, string? codCliente, string? codVendedor)
+    {
+        var p = (pais ?? string.Empty).Trim();
+        if (p.StartsWith("GT", StringComparison.OrdinalIgnoreCase) || p.Contains("GUAT", StringComparison.OrdinalIgnoreCase))
+            return "GUATEMALA";
+        if (p.StartsWith("SV", StringComparison.OrdinalIgnoreCase) || p.Contains("SALV", StringComparison.OrdinalIgnoreCase))
+            return "EL SALVADOR";
+        if ((codCliente ?? string.Empty).StartsWith("GT", StringComparison.OrdinalIgnoreCase) ||
+            (codVendedor ?? string.Empty).StartsWith("GT", StringComparison.OrdinalIgnoreCase))
+            return "GUATEMALA";
+        return "EL SALVADOR";
+    }
+
+    private static string Trunc(string? value, int maxLen)
+    {
+        if (string.IsNullOrEmpty(value)) return string.Empty;
+        var trimmed = value.Trim();
+        return trimmed.Length <= maxLen ? trimmed : trimmed[..maxLen];
+    }
+
+    private static void AddParam(System.Data.Common.DbCommand cmd, string name, object? value)
+    {
+        var p = cmd.CreateParameter();
+        p.ParameterName = name;
+        p.Value = value ?? DBNull.Value;
+        cmd.Parameters.Add(p);
     }
 
     public async Task<string> ObtenerSiguienteCorrelativoAsync(string? pais = null, CancellationToken cancellationToken = default)
@@ -77,7 +212,7 @@ public sealed class SqlServerPedidoRepository(SagrisaDbContext db) : IPedidoRepo
                     UPDATE dbo.Correlativo1 WITH (UPDLOCK, HOLDLOCK)
                     SET @next = TRY_CONVERT(numeric(18,0), NumSiguiente),
                         NumSiguiente = TRY_CONVERT(numeric(18,0), NumSiguiente) + 1
-                    WHERE Pais = @p;
+                    WHERE RTRIM(Pais) = @p AND RTRIM(IdCorrelativo) = 'PEDIDO';
 
                     IF @next IS NULL
                     BEGIN

@@ -1,0 +1,319 @@
+using System.Data;
+using System.Globalization;
+using System.Net;
+using System.Text;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Sagrisa.Application.Interfaces.Services;
+using Sagrisa.Infrastructure.Configuration;
+using Sagrisa.Infrastructure.Persistence;
+
+namespace Sagrisa.Infrastructure.Services;
+
+public sealed record PedidoCorreoRow(
+    decimal NumPedido,
+    string CodCliente,
+    string CodVendedor,
+    DateTime? FechHoraInsert,
+    decimal TotalPedido,
+    string? EmailVendedor);
+
+public sealed record CorreosBatchResult(int ProcessedCount, int SentCount, int SkippedCountryCount, int ErrorCount);
+
+public sealed class CorreosPendientesProcessor(
+    SagrisaDbContext db,
+    IGraphEmailSender emailSender,
+    IOptions<MicrosoftGraphSettings> options,
+    ILogger<CorreosPendientesProcessor> logger)
+{
+    private readonly MicrosoftGraphSettings _settings = options.Value;
+
+    public async Task<CorreosBatchResult> ProcessPendingBatchAsync(CancellationToken cancellationToken = default)
+    {
+        if (!db.Database.IsSqlServer())
+            return new CorreosBatchResult(0, 0, 0, 0);
+
+        var connection = db.Database.GetDbConnection();
+        if (connection.State != ConnectionState.Open)
+            await connection.OpenAsync(cancellationToken);
+
+        // Verificar que la tabla nativa exista sin alterar el esquema
+        using (var checkCmd = connection.CreateCommand())
+        {
+            checkCmd.CommandText = "SELECT CASE WHEN OBJECT_ID('dbo.CorreosPendientes', 'U') IS NOT NULL THEN 1 ELSE 0 END";
+            var exists = await checkCmd.ExecuteScalarAsync(cancellationToken);
+            if (exists == null || Convert.ToInt32(exists) != 1)
+                return new CorreosBatchResult(0, 0, 0, 0);
+        }
+
+        var pendingItems = new List<(int Id, decimal NumPedido, string Pais)>();
+        var batchSize = Math.Clamp(_settings.BatchSize, 1, 100);
+
+        using (var selectCmd = connection.CreateCommand())
+        {
+            selectCmd.CommandText = @"
+SELECT TOP (@BatchSize) Id, NumPedido, RTRIM(ISNULL(Pais, N'')) AS Pais
+FROM dbo.CorreosPendientes WITH (READPAST)
+WHERE Procesado = 0
+ORDER BY Id ASC;";
+            AddParam(selectCmd, "@BatchSize", batchSize);
+
+            using var reader = await selectCmd.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                pendingItems.Add((
+                    reader.GetInt32(0),
+                    reader.GetDecimal(1),
+                    reader.GetString(2).Trim()
+                ));
+            }
+        }
+
+        if (pendingItems.Count == 0)
+            return new CorreosBatchResult(0, 0, 0, 0);
+
+        int processed = 0, sent = 0, skipped = 0, errors = 0;
+
+        foreach (var item in pendingItems)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            try
+            {
+                if (!IsCountryEnabled(item.Pais))
+                {
+                    await MarkProcessedAsync(connection, item.Id, cancellationToken);
+                    processed++;
+                    skipped++;
+                    continue;
+                }
+
+                var currentOrders = await LoadOrderWithSellerEmailAsync(connection, item.NumPedido, item.Pais, cancellationToken);
+                var pendingOrders = await LoadPendingOrdersForGpAsync(connection, item.NumPedido, item.Pais, cancellationToken);
+
+                if (currentOrders.Count > 0)
+                {
+                    var subject = $"Pedido Móvil No: {item.NumPedido.ToString("0", CultureInfo.InvariantCulture)}";
+                    var html = BuildPedidoEmailHtml(item.NumPedido, currentOrders, pendingOrders);
+
+                    var recipients = currentOrders
+                        .Select(x => x.EmailVendedor)
+                        .Where(x => !string.IsNullOrWhiteSpace(x))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+
+                    if (recipients.Count == 0)
+                    {
+                        throw new InvalidOperationException($"El vendedor del pedido {item.NumPedido:0} ({item.Pais}) no tiene correo configurado en dbo.UsuariosMovil.");
+                    }
+
+                    foreach (var recipient in recipients)
+                    {
+                        await emailSender.SendHtmlEmailAsync(
+                            recipient!,
+                            _settings.BccRecipients ?? [],
+                            subject,
+                            html,
+                            cancellationToken);
+                    }
+
+                    sent++;
+                }
+
+                await MarkProcessedAsync(connection, item.Id, cancellationToken);
+                processed++;
+            }
+            catch (Exception ex)
+            {
+                errors++;
+                logger.LogWarning(ex, "Error procesando CorreosPendientes Id={Id} NumPedido={NumPedido} Pais={Pais}", item.Id, item.NumPedido, item.Pais);
+                await RecordErrorAsync(connection, item.Id, ex.Message, cancellationToken);
+            }
+        }
+
+        return new CorreosBatchResult(processed, sent, skipped, errors);
+    }
+
+    public bool IsCountryEnabled(string? pais)
+    {
+        if (string.IsNullOrWhiteSpace(pais)) return false;
+        var normalized = NormalizeCountry(pais);
+        var enabled = _settings.EnabledCountries ?? ["GUATEMALA"];
+        return enabled.Any(c => string.Equals(NormalizeCountry(c), normalized, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public static string NormalizeCountry(string? pais)
+    {
+        var p = (pais ?? string.Empty).Trim().ToUpperInvariant();
+        if (p is "GT" || p.Contains("GUAT")) return "GUATEMALA";
+        if (p is "SV" || p.Contains("SALV")) return "EL SALVADOR";
+        return p;
+    }
+
+    public static string BuildPedidoEmailHtml(
+        decimal numPedido,
+        IReadOnlyCollection<PedidoCorreoRow> nuevoPedidoRows,
+        IReadOnlyCollection<PedidoCorreoRow> pendientesRows)
+    {
+        var pedidoStr = numPedido.ToString("0", CultureInfo.InvariantCulture);
+        var sb = new StringBuilder();
+        sb.Append($"<h3>Se ha generado un nuevo Pedido Móvil: {WebUtility.HtmlEncode(pedidoStr)}</h3>");
+        sb.Append($"<h3>Pedidos pendientes de transferir a GP: {pendientesRows.Count}</h3>");
+
+        AppendOrdersTable(sb, "Nuevo Pedido", nuevoPedidoRows);
+        if (pendientesRows.Count > 0)
+        {
+            sb.Append("<br/>");
+            AppendOrdersTable(sb, "Pedido Pendiente", pendientesRows);
+        }
+
+        return sb.ToString();
+    }
+
+    private static void AppendOrdersTable(StringBuilder sb, string firstColHeader, IReadOnlyCollection<PedidoCorreoRow> rows)
+    {
+        sb.Append("<table><tr style=\"background-color: #5D7B9D; font-weight: bold; color: white;\">");
+        sb.Append($"<td>{WebUtility.HtmlEncode(firstColHeader)}</td>");
+        sb.Append("<td>Codigo Cliente</td><td>Codigo Vendedor</td><td>Fecha Pedido</td><td>Total Pedido</td></tr>");
+
+        int index = 0;
+        foreach (var row in rows)
+        {
+            index++;
+            var bg = index % 2 == 0 ? " style=\"background-color: #F7F6F3\"" : string.Empty;
+            var fecha = row.FechHoraInsert.HasValue
+                ? row.FechHoraInsert.Value.ToString("dd/MM/yyyy HH:mm:ss", CultureInfo.InvariantCulture)
+                : string.Empty;
+            var total = row.TotalPedido.ToString("N2", CultureInfo.InvariantCulture);
+
+            sb.Append($"<tr{bg}>");
+            sb.Append($"<td><center>{WebUtility.HtmlEncode(row.NumPedido.ToString("0", CultureInfo.InvariantCulture))}</center></td>");
+            sb.Append($"<td><center>{WebUtility.HtmlEncode(row.CodCliente)}</center></td>");
+            sb.Append($"<td><center>{WebUtility.HtmlEncode(row.CodVendedor)}</center></td>");
+            sb.Append($"<td><center>{WebUtility.HtmlEncode(fecha)}</center></td>");
+            sb.Append($"<td><center>{WebUtility.HtmlEncode(total)}</center></td>");
+            sb.Append("</tr>");
+        }
+
+        sb.Append("</table>");
+    }
+
+    private static async Task<List<PedidoCorreoRow>> LoadOrderWithSellerEmailAsync(
+        System.Data.Common.DbConnection connection,
+        decimal numPedido,
+        string pais,
+        CancellationToken cancellationToken)
+    {
+        var result = new List<PedidoCorreoRow>();
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = @"
+SELECT pe.NumPedido,
+       RTRIM(ISNULL(pe.CodCliente, '')) AS CodCliente,
+       RTRIM(ISNULL(pe.CodVendedor, '')) AS CodVendedor,
+       pe.FechHoraInsert,
+       ISNULL(pe.TotalPedido, 0) AS TotalPedido,
+       RTRIM(ISNULL(um.email, '')) AS EmailVendedor
+FROM dbo.PedidoEncabezado pe
+LEFT JOIN dbo.UsuariosMovil um ON RTRIM(um.CodVendedor) = RTRIM(pe.CodVendedor)
+WHERE pe.NumPedido = @NumPedido
+  AND RTRIM(ISNULL(pe.Pais, N'')) = @Pais;";
+        AddParam(cmd, "@NumPedido", numPedido);
+        AddParam(cmd, "@Pais", pais);
+
+        using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            result.Add(new PedidoCorreoRow(
+                reader.GetDecimal(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetDateTime(3),
+                reader.GetDecimal(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5)));
+        }
+
+        return result;
+    }
+
+    private static async Task<List<PedidoCorreoRow>> LoadPendingOrdersForGpAsync(
+        System.Data.Common.DbConnection connection,
+        decimal numPedido,
+        string pais,
+        CancellationToken cancellationToken)
+    {
+        var result = new List<PedidoCorreoRow>();
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = @"
+SELECT pe.NumPedido,
+       RTRIM(ISNULL(pe.CodCliente, '')) AS CodCliente,
+       RTRIM(ISNULL(pe.CodVendedor, '')) AS CodVendedor,
+       pe.FechHoraInsert,
+       ISNULL(pe.TotalPedido, 0) AS TotalPedido
+FROM dbo.PedidoEncabezado pe
+WHERE pe.NumPedido < @NumPedido
+  AND RTRIM(ISNULL(pe.Pais, N'')) = @Pais
+ORDER BY pe.NumPedido ASC;";
+        AddParam(cmd, "@NumPedido", numPedido);
+        AddParam(cmd, "@Pais", pais);
+
+        using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            result.Add(new PedidoCorreoRow(
+                reader.GetDecimal(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetDateTime(3),
+                reader.GetDecimal(4),
+                null));
+        }
+
+        return result;
+    }
+
+    private static async Task MarkProcessedAsync(
+        System.Data.Common.DbConnection connection,
+        int id,
+        CancellationToken cancellationToken)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = @"
+UPDATE dbo.CorreosPendientes
+SET Procesado = 1,
+    FechaProcesado = GETDATE(),
+    MensajeError = NULL
+WHERE Id = @Id;";
+        AddParam(cmd, "@Id", id);
+        await cmd.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static async Task RecordErrorAsync(
+        System.Data.Common.DbConnection connection,
+        int id,
+        string errorMessage,
+        CancellationToken cancellationToken)
+    {
+        var safeMsg = string.IsNullOrWhiteSpace(errorMessage)
+            ? "Error desconocido al enviar correo por Microsoft Graph."
+            : errorMessage.Trim();
+        if (safeMsg.Length > 500) safeMsg = safeMsg[..500];
+
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = @"
+UPDATE dbo.CorreosPendientes
+SET MensajeError = @Error
+WHERE Id = @Id;";
+        AddParam(cmd, "@Error", safeMsg);
+        AddParam(cmd, "@Id", id);
+        await cmd.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static void AddParam(System.Data.Common.DbCommand cmd, string name, object? value)
+    {
+        var p = cmd.CreateParameter();
+        p.ParameterName = name;
+        p.Value = value ?? DBNull.Value;
+        cmd.Parameters.Add(p);
+    }
+}

@@ -232,7 +232,7 @@ namespace Sagrisa.UnitTests.Services
             Assert.NotNull(result.Data);
             Assert.Equal(OrderStatus.PendingApproval, result.Data!.Encabezado.Status);
             Assert.Equal("Pendiente", result.Data.Encabezado.Estatus);
-            Assert.Equal("GT", result.Data.Encabezado.Pais);
+            Assert.Equal("GUATEMALA", result.Data.Encabezado.Pais);
             aprobacionRepo.Verify(
                 x => x.CrearAsync(
                     It.Is<Aprobacion>(a =>

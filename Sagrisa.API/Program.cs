@@ -6,14 +6,22 @@ using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
 using Sagrisa.API.Middlewares;
+using Sagrisa.API.Workers;
+using Sagrisa.Application.Interfaces.Services;
 using Sagrisa.Infrastructure;
 using Sagrisa.API.Health;
 using Sagrisa.Infrastructure.Configuration;
+using Sagrisa.Infrastructure.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // 1. Inyeccion de dependencias de Infrastructure (Repositorios, Seguridad, Servicios de Negocio)
 builder.Services.AddInfrastructure(builder.Configuration);
+builder.Services.AddHttpClient<IGraphEmailSender, MicrosoftGraphEmailSender>(client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(30);
+});
+builder.Services.AddHostedService<CorreosPendientesBackgroundService>();
 
 // 2. Configuracion de Controladores y formateo JSON
 builder.Services.AddControllers();

@@ -74,11 +74,13 @@ public static class DivisionScopeHelper
     public static HashSet<string> GetManagerSellerCodes(
         IEnumerable<Usuario> users,
         string? division,
-        string? managerDui)
+        string? managerDui,
+        string? managerCodVendedor = null)
     {
         var hasDivision = !string.IsNullOrWhiteSpace(division);
         var hasManagerDui = !string.IsNullOrWhiteSpace(managerDui);
-        if (!hasDivision && !hasManagerDui)
+        var hasManagerCode = !string.IsNullOrWhiteSpace(managerCodVendedor);
+        if (!hasDivision && !hasManagerDui && !hasManagerCode)
         {
             return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
@@ -86,24 +88,41 @@ public static class DivisionScopeHelper
         return users
             .Where(u =>
                 (hasDivision && MatchAreaOrDivision(u.Division, division)) ||
-                (hasManagerDui && string.Equals(u.GerenciadoPor, managerDui, StringComparison.OrdinalIgnoreCase)))
+                (hasManagerDui && string.Equals(u.GerenciadoPor, managerDui, StringComparison.OrdinalIgnoreCase)) ||
+                (hasManagerCode && string.Equals(u.GerenciadoPor, managerCodVendedor, StringComparison.OrdinalIgnoreCase)) ||
+                (hasManagerCode && string.Equals(u.SupervisadoPor, managerCodVendedor, StringComparison.OrdinalIgnoreCase)))
             .Select(u => u.CodVendedor)
             .Where(c => !string.IsNullOrWhiteSpace(c))
             .Cast<string>()
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
 
-    public static HashSet<string> GetSupervisorSellerCodes(IEnumerable<Usuario> users, string? supervisorDui)
+    public static HashSet<string> GetSupervisorSellerCodes(
+        IEnumerable<Usuario> users,
+        string? supervisorDui,
+        string? supervisorCodVendedor = null,
+        string? supervisorDivision = null)
     {
-        if (string.IsNullOrWhiteSpace(supervisorDui))
+        var hasDui = !string.IsNullOrWhiteSpace(supervisorDui);
+        var hasCode = !string.IsNullOrWhiteSpace(supervisorCodVendedor);
+        var userList = users.ToList();
+
+        var direct = userList
+            .Where(u =>
+                (hasDui && (string.Equals(u.SupervisadoPor, supervisorDui, StringComparison.OrdinalIgnoreCase) || string.Equals(u.GerenciadoPor, supervisorDui, StringComparison.OrdinalIgnoreCase))) ||
+                (hasCode && (string.Equals(u.SupervisadoPor, supervisorCodVendedor, StringComparison.OrdinalIgnoreCase) || string.Equals(u.GerenciadoPor, supervisorCodVendedor, StringComparison.OrdinalIgnoreCase))))
+            .Select(u => u.CodVendedor)
+            .Where(c => !string.IsNullOrWhiteSpace(c))
+            .Cast<string>()
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        if (direct.Count > 0 || string.IsNullOrWhiteSpace(supervisorDivision))
         {
-            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            return direct;
         }
 
-        return users
-            .Where(u =>
-                string.Equals(u.SupervisadoPor, supervisorDui, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(u.GerenciadoPor, supervisorDui, StringComparison.OrdinalIgnoreCase))
+        return userList
+            .Where(u => MatchAreaOrDivision(u.Division, supervisorDivision))
             .Select(u => u.CodVendedor)
             .Where(c => !string.IsNullOrWhiteSpace(c))
             .Cast<string>()

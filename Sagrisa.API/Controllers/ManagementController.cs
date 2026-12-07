@@ -690,19 +690,12 @@ public sealed class ManagementController(
 
         if (DivisionScopeHelper.IsDivisionManager(CurrentUserRole))
         {
-            var hasDivision = !string.IsNullOrWhiteSpace(CurrentUserDivision);
-            var hasManagerDui = !string.IsNullOrWhiteSpace(CurrentUserDui);
-            if (!hasDivision && !hasManagerDui)
-            {
-                return [];
-            }
-
-            return users.Where(u =>
-                (hasDivision && MatchAreaOrDivision(u.Division, CurrentUserDivision)) ||
-                (hasManagerDui && string.Equals(u.GerenciadoPor, CurrentUserDui, StringComparison.OrdinalIgnoreCase))).ToList();
+            var sellerSet = DivisionScopeHelper.GetManagerSellerCodes(users, CurrentUserDivision, CurrentUserDui, CurrentUserCodVendedor);
+            return users.Where(u => !string.IsNullOrWhiteSpace(u.CodVendedor) && sellerSet.Contains(u.CodVendedor)).ToList();
         }
 
-        return users.Where(x => string.Equals(x.SupervisadoPor, CurrentUserDui, StringComparison.OrdinalIgnoreCase) || string.Equals(x.GerenciadoPor, CurrentUserDui, StringComparison.OrdinalIgnoreCase)).ToList();
+        var supSet = DivisionScopeHelper.GetSupervisorSellerCodes(users, CurrentUserDui, CurrentUserCodVendedor, CurrentUserDivision);
+        return users.Where(x => !string.IsNullOrWhiteSpace(x.CodVendedor) && supSet.Contains(x.CodVendedor)).ToList();
     }
 
     private async Task<HashSet<string>> GetAllowedSellerCodes(CancellationToken cancellationToken)

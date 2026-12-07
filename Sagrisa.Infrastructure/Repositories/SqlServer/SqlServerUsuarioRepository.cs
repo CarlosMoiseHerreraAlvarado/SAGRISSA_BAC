@@ -1,4 +1,7 @@
-﻿using Microsoft.EntityFrameworkCore;
+﻿using System.Data;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.EntityFrameworkCore;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
@@ -6,13 +9,52 @@ using Sagrisa.Infrastructure.Persistence;
 
 namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
+/// <summary>
+/// Reads real SAGRISA staff and customers directly in real-time from native SQL Server ERP/Movil tables
+/// (dbo.UsuariosMovil, dbo.UsuariosMovil_Nueva, dbo.WS_Cliente) with zero hardcoded/mock credentials.
+/// </summary>
 public sealed class SqlServerUsuarioRepository(SagrisaDbContext db) : IUsuarioRepository
 {
     public async Task<IReadOnlyCollection<Usuario>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
-        => await db.Usuarios.AsNoTracking().OrderBy(x => x.Nombre).ToListAsync(cancellationToken);
+    {
+        var nativeUsers = await TryLoadNativeStaffAsync(cancellationToken);
+        if (nativeUsers is not null)
+        {
+            return nativeUsers.OrderBy(x => x.Nombre).ToList();
+        }
+
+        return await db.Usuarios.AsNoTracking().OrderBy(x => x.Nombre).ToListAsync(cancellationToken);
+    }
 
     public async Task<PagedResult<Usuario>> ObtenerPaginadoAsync(int pageNumber, int pageSize, string? query, CancellationToken cancellationToken = default)
     {
+        var page = Math.Max(1, pageNumber);
+        var size = Math.Clamp(pageSize, 1, 200);
+        var nativeUsers = await TryLoadNativeStaffAsync(cancellationToken);
+
+        if (nativeUsers is not null)
+        {
+            IEnumerable<Usuario> filtered = nativeUsers;
+            if (!string.IsNullOrWhiteSpace(query))
+            {
+                var q = query.Trim();
+                filtered = filtered.Where(x =>
+                    x.Nombre.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    x.Dui.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    (x.CodVendedor != null && x.CodVendedor.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                    (x.DocPersonal != null && x.DocPersonal.Contains(q, StringComparison.OrdinalIgnoreCase)));
+            }
+
+            var ordered = filtered.OrderBy(x => x.Nombre).ToList();
+            return new PagedResult<Usuario>
+            {
+                Items = ordered.Skip((page - 1) * size).Take(size).ToList(),
+                PageNumber = page,
+                PageSize = size,
+                TotalCount = ordered.Count
+            };
+        }
+
         var source = db.Usuarios.AsNoTracking();
         if (!string.IsNullOrWhiteSpace(query))
         {
@@ -25,32 +67,86 @@ public sealed class SqlServerUsuarioRepository(SagrisaDbContext db) : IUsuarioRe
 
         var total = await source.CountAsync(cancellationToken);
         var items = await source.OrderBy(x => x.Nombre)
-            .Skip((pageNumber - 1) * pageSize)
+            .Skip((page - 1) * size)
             .Take(pageSize)
             .ToListAsync(cancellationToken);
 
         return new PagedResult<Usuario>
         {
             Items = items,
-            PageNumber = pageNumber,
-            PageSize = pageSize,
+            PageNumber = page,
+            PageSize = size,
             TotalCount = total
         };
     }
 
-    public Task<Usuario?> ObtenerPorIdAsync(Guid id, CancellationToken cancellationToken = default)
-        => db.Usuarios.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
+    public async Task<Usuario?> ObtenerPorIdAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        var nativeUsers = await TryLoadNativeStaffAsync(cancellationToken);
+        if (nativeUsers is not null)
+        {
+            var staff = nativeUsers.FirstOrDefault(x => x.Id == id);
+            if (staff is not null) return staff;
 
-    public Task<Usuario?> ObtenerPorCodVendedorAsync(string codVendedor, CancellationToken cancellationToken = default)
-        => db.Usuarios.AsNoTracking().FirstOrDefaultAsync(
-            x => x.CodVendedor == codVendedor.Trim(), cancellationToken);
+            return await TryFindNativeClientByIdAsync(id, cancellationToken);
+        }
 
-    public Task<Usuario?> ObtenerPorDuiAsync(string dui, CancellationToken cancellationToken = default)
-        => db.Usuarios.AsNoTracking().FirstOrDefaultAsync(
-            x => x.Dui == dui.Trim(), cancellationToken);
+        return await db.Usuarios.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
+    }
+
+    public async Task<Usuario?> ObtenerPorCodVendedorAsync(string codVendedor, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(codVendedor)) return null;
+        var key = codVendedor.Trim();
+
+        var nativeUsers = await TryLoadNativeStaffAsync(cancellationToken);
+        if (nativeUsers is not null)
+        {
+            var staff = nativeUsers.FirstOrDefault(x =>
+                string.Equals(x.CodVendedor, key, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(x.Dui, key, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(x.DocPersonal, key, StringComparison.OrdinalIgnoreCase));
+            if (staff is not null) return staff;
+
+            return await TryFindNativeClientAsync(key, cancellationToken);
+        }
+
+        return await db.Usuarios.AsNoTracking().FirstOrDefaultAsync(x => x.CodVendedor == key, cancellationToken);
+    }
+
+    public async Task<Usuario?> ObtenerPorDuiAsync(string dui, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(dui)) return null;
+        var key = dui.Trim();
+        var keyDigits = new string(key.Where(char.IsDigit).ToArray());
+
+        var nativeUsers = await TryLoadNativeStaffAsync(cancellationToken);
+        if (nativeUsers is not null)
+        {
+            var staff = nativeUsers.FirstOrDefault(x =>
+                string.Equals(x.Dui, key, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(x.CodVendedor, key, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(x.DocPersonal, key, StringComparison.OrdinalIgnoreCase) ||
+                (keyDigits.Length >= 8 && (
+                    DigitsOnly(x.Dui) == keyDigits ||
+                    DigitsOnly(x.DocPersonal) == keyDigits)));
+            if (staff is not null) return staff;
+
+            return await TryFindNativeClientAsync(key, cancellationToken);
+        }
+
+        return await db.Usuarios.AsNoTracking().FirstOrDefaultAsync(x => x.Dui == key, cancellationToken);
+    }
 
     public async Task<bool> ActualizarPinAsync(Guid id, string pinHash, CancellationToken cancellationToken = default)
     {
+        // No sobrescribir las tablas nativas de Movil durante la auto-migración BCrypt en login.
+        var nativeUsers = await TryLoadNativeStaffAsync(cancellationToken);
+        if (nativeUsers is not null)
+        {
+            return false;
+        }
+
         var usuario = await db.Usuarios.FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
         if (usuario is null) return false;
 
@@ -67,5 +163,299 @@ public sealed class SqlServerUsuarioRepository(SagrisaDbContext db) : IUsuarioRe
         await db.SaveChangesAsync(cancellationToken);
         return usuario;
     }
-}
 
+    private async Task<List<Usuario>?> TryLoadNativeStaffAsync(CancellationToken cancellationToken)
+    {
+        var conn = db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+        {
+            await conn.OpenAsync(cancellationToken);
+        }
+
+        await using var checkCmd = conn.CreateCommand();
+        checkCmd.CommandText = "SELECT CASE WHEN OBJECT_ID('dbo.UsuariosMovil', 'U') IS NOT NULL THEN 1 ELSE 0 END";
+        var hasNative = Convert.ToInt32(await checkCmd.ExecuteScalarAsync(cancellationToken)) == 1;
+        if (!hasNative) return null;
+
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+WITH RawStaff AS (
+    SELECT
+        1 AS SourcePriority,
+        LTRIM(RTRIM(Pin)) AS Pin,
+        LTRIM(RTRIM(Nombre)) AS Nombre,
+        LTRIM(RTRIM(Division)) AS Division,
+        LTRIM(RTRIM(Pais)) AS Pais,
+        LTRIM(RTRIM(CodVendedor)) AS CodVendedor,
+        LTRIM(RTRIM(Cargo)) AS Cargo,
+        LTRIM(RTRIM(email)) AS Email,
+        LTRIM(RTRIM(Cambiado)) AS Cambiado,
+        LTRIM(RTRIM(Dui)) AS Dui,
+        LTRIM(RTRIM(DocPersonal)) AS DocPersonal,
+        FechaSesion,
+        LTRIM(RTRIM(GerenciadoPor)) AS GerenciadoPor,
+        LTRIM(RTRIM(SupervisadoPor)) AS SupervisadoPor,
+        LTRIM(RTRIM(Rol)) AS Rol
+    FROM dbo.UsuariosMovil
+    WHERE Nombre IS NOT NULL AND LTRIM(RTRIM(Nombre)) <> ''
+      AND Pin IS NOT NULL AND LTRIM(RTRIM(Pin)) <> ''
+
+    UNION ALL
+
+    SELECT
+        2 AS SourcePriority,
+        LTRIM(RTRIM(Pin)) AS Pin,
+        LTRIM(RTRIM(Nombre)) AS Nombre,
+        LTRIM(RTRIM(Division)) AS Division,
+        LTRIM(RTRIM(Pais)) AS Pais,
+        LTRIM(RTRIM(CodVendedor)) AS CodVendedor,
+        LTRIM(RTRIM(Cargo)) AS Cargo,
+        LTRIM(RTRIM(email)) AS Email,
+        LTRIM(RTRIM(Cambiado)) AS Cambiado,
+        LTRIM(RTRIM(Dui)) AS Dui,
+        LTRIM(RTRIM(DocPersonal)) AS DocPersonal,
+        FechaSesion,
+        LTRIM(RTRIM(GerenciadoPor)) AS GerenciadoPor,
+        LTRIM(RTRIM(SupervisadoPor)) AS SupervisadoPor,
+        LTRIM(RTRIM(Rol)) AS Rol
+    FROM dbo.UsuariosMovil_Nueva
+    WHERE OBJECT_ID('dbo.UsuariosMovil_Nueva', 'U') IS NOT NULL
+      AND Nombre IS NOT NULL AND LTRIM(RTRIM(Nombre)) <> ''
+      AND UPPER(LTRIM(RTRIM(Nombre))) NOT LIKE '%PRUEBA%'
+      AND Pin IS NOT NULL AND LTRIM(RTRIM(Pin)) <> ''
+)
+SELECT
+    Pin, Nombre, Division, Pais, CodVendedor, Cargo, Email, Cambiado,
+    Dui, DocPersonal, FechaSesion, GerenciadoPor, SupervisadoPor, Rol, SourcePriority
+FROM RawStaff;";
+
+        var candidates = new List<(Usuario User, int RoleRank, int SourcePriority)>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var pin = ReadTrimmed(reader, 0);
+            var nombre = ReadTrimmed(reader, 1);
+            if (string.IsNullOrWhiteSpace(nombre) || string.IsNullOrWhiteSpace(pin)) continue;
+
+            var division = ReadTrimmed(reader, 2);
+            var pais = ReadTrimmed(reader, 3);
+            var codVendedor = ReadTrimmed(reader, 4);
+            var cargo = ReadTrimmed(reader, 5);
+            var email = ReadTrimmed(reader, 6);
+            var cambiado = ReadTrimmed(reader, 7) ?? "N";
+            var dui = ReadTrimmed(reader, 8);
+            var docPersonal = ReadTrimmed(reader, 9);
+            var fechaSesion = reader.IsDBNull(10) ? (DateTime?)null : reader.GetDateTime(10);
+            var gerenciadoPor = ReadTrimmed(reader, 11);
+            var supervisadoPor = ReadTrimmed(reader, 12);
+            var rawRol = ReadTrimmed(reader, 13);
+            var sourcePriority = reader.GetInt32(14);
+
+            // Descartar registros de prueba explícitos del legado (SVPRUEBA, GTPRUEBA, USUARIO DE PRUEBA)
+            if (string.Equals(codVendedor, "SVPRUEBA", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(codVendedor, "GTPRUEBA", StringComparison.OrdinalIgnoreCase) ||
+                nombre.Contains("PRUEBA", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var (mappedRole, roleRank) = MapNativeRole(rawRol, cargo);
+            var primaryKey = FirstNonEmpty(codVendedor, dui, docPersonal, email, nombre)!;
+            var effectiveDui = FirstNonEmpty(dui, docPersonal, codVendedor, primaryKey)!;
+
+            var user = new Usuario
+            {
+                Id = DeterministicGuid($"staff:{primaryKey.ToUpperInvariant()}"),
+                Dui = effectiveDui,
+                Pin = pin,
+                PinHash = null,
+                Nombre = nombre,
+                Division = NormalizeDivisionLabel(division),
+                Pais = pais,
+                CodVendedor = codVendedor,
+                Cargo = cargo,
+                Email = email,
+                Cambiado = cambiado,
+                DocPersonal = docPersonal,
+                FechaSesion = fechaSesion,
+                GerenciadoPor = gerenciadoPor,
+                SupervisadoPor = supervisadoPor,
+                Rol = mappedRole,
+                IsActive = true,
+                IsOfflineCapable = string.Equals(mappedRole, "Vendedor", StringComparison.OrdinalIgnoreCase)
+            };
+
+            candidates.Add((user, roleRank, sourcePriority));
+        }
+
+        // Agrupar por identidad real: priorizar primero el rol jerárquico explícito (DIR > ADM > GTE > SUP > PRO > VEN)
+        // y luego la tabla operativa principal UsuariosMovil (SourcePriority = 1) para conservar el PIN vigente.
+        var deduplicated = candidates
+            .GroupBy(c => (c.User.CodVendedor ?? c.User.Dui).ToUpperInvariant(), StringComparer.OrdinalIgnoreCase)
+            .Select(g => g
+                .OrderBy(x => x.RoleRank)
+                .ThenBy(x => x.SourcePriority)
+                .ThenByDescending(x => !string.IsNullOrWhiteSpace(x.User.Dui) && x.User.Dui != x.User.CodVendedor)
+                .First().User)
+            .ToList();
+
+        return deduplicated;
+    }
+
+    private async Task<Usuario?> TryFindNativeClientAsync(string identifier, CancellationToken cancellationToken)
+    {
+        var conn = db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+        {
+            await conn.OpenAsync(cancellationToken);
+        }
+
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+IF OBJECT_ID('dbo.WS_Cliente', 'U') IS NOT NULL
+BEGIN
+    SELECT TOP 1
+        LTRIM(RTRIM(w.CodCliente)) AS CodCliente,
+        LTRIM(RTRIM(w.Password)) AS Clave,
+        LTRIM(RTRIM(ISNULL(c.nom_cliente, ISNULL(w.Billing_Name, w.CodCliente)))) AS Nombre,
+        LTRIM(RTRIM(ISNULL(w.Correo, c.correo))) AS Correo,
+        LTRIM(RTRIM(ISNULL(w.Dui, w.CodCliente))) AS Dui
+    FROM dbo.WS_Cliente w
+    LEFT JOIN dbo.clientes c ON LTRIM(RTRIM(c.cod_cliente)) = LTRIM(RTRIM(w.CodCliente))
+    WHERE w.Password IS NOT NULL AND LTRIM(RTRIM(w.Password)) <> ''
+      AND (LTRIM(RTRIM(w.CodCliente)) = @id OR LTRIM(RTRIM(w.Dui)) = @id);
+END";
+        var p = cmd.CreateParameter();
+        p.ParameterName = "@id";
+        p.Value = identifier.Trim();
+        cmd.Parameters.Add(p);
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+
+        var codCliente = ReadTrimmed(reader, 0);
+        var clave = ReadTrimmed(reader, 1);
+        if (string.IsNullOrWhiteSpace(codCliente) || string.IsNullOrWhiteSpace(clave)) return null;
+
+        var nombre = ReadTrimmed(reader, 2) ?? codCliente;
+        var correo = ReadTrimmed(reader, 3);
+
+        return new Usuario
+        {
+            Id = DeterministicGuid($"client:{codCliente.ToUpperInvariant()}"),
+            Dui = codCliente, // Alinea con dbo.clientes.dui / cod_cliente para el alcance propio del Cliente
+            Pin = clave,
+            PinHash = null,
+            Nombre = nombre,
+            Pais = codCliente.StartsWith("GT", StringComparison.OrdinalIgnoreCase) ? "GUATEMALA" : "EL SALVADOR",
+            CodVendedor = null,
+            Cargo = "CLIENTE",
+            Email = correo,
+            Rol = "Cliente",
+            IsActive = true,
+            IsOfflineCapable = false
+        };
+    }
+
+    private async Task<Usuario?> TryFindNativeClientByIdAsync(Guid id, CancellationToken cancellationToken)
+    {
+        var conn = db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+        {
+            await conn.OpenAsync(cancellationToken);
+        }
+
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+IF OBJECT_ID('dbo.WS_Cliente', 'U') IS NOT NULL
+BEGIN
+    SELECT
+        LTRIM(RTRIM(w.CodCliente)) AS CodCliente,
+        LTRIM(RTRIM(w.Password)) AS Clave,
+        LTRIM(RTRIM(ISNULL(c.nom_cliente, ISNULL(w.Billing_Name, w.CodCliente)))) AS Nombre,
+        LTRIM(RTRIM(ISNULL(w.Correo, c.correo))) AS Correo
+    FROM dbo.WS_Cliente w
+    LEFT JOIN dbo.clientes c ON LTRIM(RTRIM(c.cod_cliente)) = LTRIM(RTRIM(w.CodCliente))
+    WHERE w.Password IS NOT NULL AND LTRIM(RTRIM(w.Password)) <> '';
+END";
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var codCliente = ReadTrimmed(reader, 0);
+            var clave = ReadTrimmed(reader, 1);
+            if (string.IsNullOrWhiteSpace(codCliente) || string.IsNullOrWhiteSpace(clave)) continue;
+
+            var candidateId = DeterministicGuid($"client:{codCliente.ToUpperInvariant()}");
+            if (candidateId != id) continue;
+
+            return new Usuario
+            {
+                Id = candidateId,
+                Dui = codCliente,
+                Pin = clave,
+                Nombre = ReadTrimmed(reader, 2) ?? codCliente,
+                Pais = codCliente.StartsWith("GT", StringComparison.OrdinalIgnoreCase) ? "GUATEMALA" : "EL SALVADOR",
+                Cargo = "CLIENTE",
+                Email = ReadTrimmed(reader, 3),
+                Rol = "Cliente",
+                IsActive = true,
+                IsOfflineCapable = false
+            };
+        }
+
+        return null;
+    }
+
+    private static (string RoleName, int Rank) MapNativeRole(string? rawRol, string? cargo)
+    {
+        var r = (rawRol ?? string.Empty).Trim().ToUpperInvariant();
+        var c = (cargo ?? string.Empty).Trim().ToUpperInvariant();
+
+        if (r is "DIR" or "DIRECTOR")
+            return ("Director", 1);
+        if (r is "ADM" or "ADMIN")
+            return ("Admin", 2);
+        if (r is "GTE" or "GERENTE" || c.StartsWith("GTE", StringComparison.Ordinal))
+            return ("Gerente", 3);
+        if (r is "SUP" or "SUPERVISOR" || c.StartsWith("SUP", StringComparison.Ordinal))
+            return ("Supervisor", 4);
+        if (r is "PRO" or "PROMOTOR" || c.StartsWith("PROM", StringComparison.Ordinal))
+            return ("Promotor", 5);
+
+        return ("Vendedor", 6);
+    }
+
+    private static string? NormalizeDivisionLabel(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var upper = raw.Trim().ToUpperInvariant();
+        if (upper.StartsWith("AGRI", StringComparison.Ordinal)) return "Agrícola";
+        if (upper.StartsWith("VET", StringComparison.Ordinal)) return "Veterinaria";
+        if (upper.StartsWith("IND", StringComparison.Ordinal)) return "Industrial";
+        if (upper.StartsWith("TAL", StringComparison.Ordinal)) return "Talleres";
+        if (upper.StartsWith("PRO", StringComparison.Ordinal)) return "Proyectos";
+        return raw.Trim();
+    }
+
+    private static string? ReadTrimmed(IDataRecord record, int index)
+    {
+        if (record.IsDBNull(index)) return null;
+        var val = record.GetValue(index)?.ToString()?.Trim();
+        return string.IsNullOrWhiteSpace(val) ? null : val;
+    }
+
+    private static string DigitsOnly(string? input) =>
+        string.IsNullOrWhiteSpace(input) ? string.Empty : new string(input.Where(char.IsDigit).ToArray());
+
+    private static string? FirstNonEmpty(params string?[] values) =>
+        values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim();
+
+    private static Guid DeterministicGuid(string key)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"sagrisa-native:{key}"));
+        Span<byte> bytes = stackalloc byte[16];
+        hash.AsSpan(0, 16).CopyTo(bytes);
+        return new Guid(bytes);
+    }
+}

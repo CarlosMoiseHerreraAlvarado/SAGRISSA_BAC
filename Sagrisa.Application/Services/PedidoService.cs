@@ -100,8 +100,12 @@ public class PedidoService : IPedidoService
         if (authenticatedSeller is not null && requestedSeller is not null && !string.Equals(authenticatedSeller, requestedSeller, StringComparison.OrdinalIgnoreCase))
             return ApiResponse<PedidoDetalladoResponseDto>.Fail("El vendedor del pedido no coincide con la sesión activa.");
         var vendedor = authenticatedSeller ?? requestedSeller ?? FirstNonEmpty(cliente.Vendedor) ?? "PWA";
+        var paisCliente = cliente.CodCliente.StartsWith("GT", StringComparison.OrdinalIgnoreCase)
+            || vendedor.StartsWith("GT", StringComparison.OrdinalIgnoreCase)
+            ? "GUATEMALA"
+            : "EL SALVADOR";
         var pedidoId = request.Id.GetValueOrDefault(Guid.NewGuid());
-        var correlativo = await _pedidoRepository.ObtenerSiguienteCorrelativoAsync(cliente.Ciudad, cancellationToken);
+        var correlativo = await _pedidoRepository.ObtenerSiguienteCorrelativoAsync(paisCliente, cancellationToken);
         var detalles = new List<PedidoDetalle>();
         var lineasBajoPrecioBase = new List<string>();
         decimal totalCalculado = 0m;
@@ -140,7 +144,6 @@ public class PedidoService : IPedidoService
         }
 
         var requiereAprobacion = lineasBajoPrecioBase.Count > 0;
-        var paisCliente = cliente.CodCliente.StartsWith("GT", StringComparison.OrdinalIgnoreCase) ? "GT" : "SV";
         var now = DateTime.UtcNow;
         var nuevoPedido = new Pedido
         {
