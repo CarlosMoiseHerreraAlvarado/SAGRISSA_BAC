@@ -319,7 +319,7 @@ public sealed class ManagementController(
         var isSupervisor = string.Equals(CurrentUserRole, "Supervisor", StringComparison.OrdinalIgnoreCase);
 
         var scopedUsers = (await GetScopedUsers(cancellationToken, effectiveArea)).ToList();
-        if (!string.IsNullOrWhiteSpace(vendedor))
+        if (!isVendedor && !string.IsNullOrWhiteSpace(vendedor))
         {
             var q = vendedor.Trim();
             scopedUsers = scopedUsers.Where(u =>
@@ -331,6 +331,65 @@ public sealed class ManagementController(
         var usersBySeller = scopedUsers
             .Where(x => !string.IsNullOrWhiteSpace(x.CodVendedor))
             .ToDictionary(x => x.CodVendedor!, StringComparer.OrdinalIgnoreCase);
+
+        IReadOnlyCollection<string>? realSellerFilter = isVendedor
+            ? (!string.IsNullOrWhiteSpace(CurrentUserCodVendedor) ? [CurrentUserCodVendedor.Trim()] : ["__NONE__"])
+            : (usersBySeller.Count > 0 ? usersBySeller.Keys.ToList() : null);
+
+        var rendimientoReal = (await metaRepository.ObtenerRendimientoRealAsync(
+            periodStart.Year,
+            periodStart.Month,
+            periodEnd.Month,
+            realSellerFilter,
+            cancellationToken)) ?? RendimientoRealResultado.Empty;
+
+        var realVentas = rendimientoReal.VentasPorDivisionMes
+            .Where(v => string.IsNullOrWhiteSpace(effectiveArea) ||
+                        MatchAreaOrDivision(v.DivisionCodigo, effectiveArea) ||
+                        MatchAreaOrDivision(GetDivisionDisplayName(v.DivisionCodigo), effectiveArea))
+            .ToList();
+
+        if (realVentas.Count > 0)
+        {
+            var totalCobrosPeriodo = rendimientoReal.CobrosPorMes.Sum(c => c.Cobros);
+            var totalSalesPeriodo = realVentas.Sum(v => v.Ventas);
+
+            var realData = realVentas
+                .GroupBy(v => v.DivisionCodigo, StringComparer.OrdinalIgnoreCase)
+                .OrderBy(g => g.Key)
+                .Select(g =>
+                {
+                    var code = g.Key.ToUpperInvariant();
+                    var name = GetDivisionDisplayName(code);
+                    var sales = g.Sum(x => x.Ventas);
+                    var target = g.Sum(x => x.Presupuesto);
+                    var unit = g.Select(x => x.Moneda).FirstOrDefault() ?? "USD";
+                    var divCollections = totalSalesPeriodo > 0
+                        ? Math.Round(totalCobrosPeriodo * (sales / totalSalesPeriodo), 2)
+                        : 0m;
+
+                    return (object)new
+                    {
+                        id = $"div-{code.ToLowerInvariant()}",
+                        title = $"{name} ({periodType})",
+                        code,
+                        name,
+                        projection = target,
+                        sales,
+                        pendingToSell = Math.Max(0, target - sales),
+                        collections = divCollections,
+                        pendingToCollect = Math.Max(0, target - divCollections),
+                        percentage = target == 0 ? 0 : Math.Round(sales / target * 100, 2),
+                        current = sales,
+                        target,
+                        unit,
+                        owner = isVendedor ? (CurrentUserCodVendedor ?? name) : $"División {name}",
+                        status = target == 0 || sales < target * 0.7m ? "needs_attention" : "on_track"
+                    };
+                }).ToList();
+
+            return Ok(new { success = true, message = "Metas obtenidas desde SQL Server.", data = realData });
+        }
 
         var metas = allMetas
             .Where(x => string.IsNullOrWhiteSpace(scope) || string.Equals(x.PeriodoTipo, scope, StringComparison.OrdinalIgnoreCase))
@@ -460,6 +519,235 @@ public sealed class ManagementController(
 
         return Ok(new { success = true, message = "Metas obtenidas.", data });
     }
+
+    [HttpGet("goals/resumen")]
+    public async Task<IActionResult> GoalsResumen(
+        [FromQuery] string? periodo = "mensual",
+        [FromQuery] string? valor = null,
+        [FromQuery] int? year = null,
+        [FromQuery] string? vendedor = null,
+        CancellationToken cancellationToken = default)
+    {
+        var now = DateTime.UtcNow;
+        var targetYear = year is >= 2020 and <= 2100 ? year.Value : now.Year;
+        var periodType = (periodo ?? "mensual").Trim().ToLowerInvariant();
+        int monthStart, monthEnd;
+        string periodLabel;
+
+        if (periodType.Contains("tri") || (!string.IsNullOrWhiteSpace(valor) && valor.StartsWith("T", StringComparison.OrdinalIgnoreCase)))
+        {
+            periodType = "trimestral";
+            int quarter = (now.Month - 1) / 3 + 1;
+            if (!string.IsNullOrWhiteSpace(valor))
+            {
+                if (valor.Contains('1')) quarter = 1;
+                else if (valor.Contains('2')) quarter = 2;
+                else if (valor.Contains('3')) quarter = 3;
+                else if (valor.Contains('4')) quarter = 4;
+            }
+            monthStart = (quarter - 1) * 3 + 1;
+            monthEnd = monthStart + 2;
+            periodLabel = $"T{quarter}";
+        }
+        else if (periodType.Contains("anu"))
+        {
+            periodType = "anual";
+            monthStart = 1;
+            monthEnd = 12;
+            periodLabel = $"{targetYear}";
+        }
+        else
+        {
+            periodType = "mensual";
+            int month = now.Month;
+            if (!string.IsNullOrWhiteSpace(valor))
+            {
+                var v = valor.Trim().ToLowerInvariant();
+                if (v.Contains("ene")) month = 1;
+                else if (v.Contains("feb")) month = 2;
+                else if (v.Contains("mar")) month = 3;
+                else if (v.Contains("abr")) month = 4;
+                else if (v.Contains("may")) month = 5;
+                else if (v.Contains("jun")) month = 6;
+                else if (v.Contains("jul")) month = 7;
+                else if (v.Contains("ago")) month = 8;
+                else if (v.Contains("sep")) month = 9;
+                else if (v.Contains("oct")) month = 10;
+                else if (v.Contains("nov")) month = 11;
+                else if (v.Contains("dic")) month = 12;
+                else if (int.TryParse(v, out var m) && m is >= 1 and <= 12) month = m;
+            }
+            monthStart = month;
+            monthEnd = month;
+            periodLabel = GetMonthLabel(month);
+        }
+
+        var isVendedor = string.Equals(CurrentUserRole, "Vendedor", StringComparison.OrdinalIgnoreCase);
+        string? effectiveSellerCode;
+        if (isVendedor)
+        {
+            effectiveSellerCode = CurrentUserCodVendedor?.Trim();
+            if (string.IsNullOrWhiteSpace(effectiveSellerCode))
+                return Forbid();
+        }
+        else
+        {
+            effectiveSellerCode = !string.IsNullOrWhiteSpace(vendedor) ? vendedor.Trim() : CurrentUserCodVendedor?.Trim();
+            if (!string.IsNullOrWhiteSpace(effectiveSellerCode) && !DivisionScopeHelper.IsGlobalPrivileged(CurrentUserRole))
+            {
+                var allowed = (await GetScopedUsers(cancellationToken, DivisionScopeHelper.IsDivisionManager(CurrentUserRole) ? CurrentUserDivision : null))
+                    .Where(u => !string.IsNullOrWhiteSpace(u.CodVendedor))
+                    .Select(u => u.CodVendedor!.Trim())
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (!allowed.Contains(effectiveSellerCode))
+                    return Forbid();
+            }
+        }
+
+        IReadOnlyCollection<string>? sellerFilter = !string.IsNullOrWhiteSpace(effectiveSellerCode)
+            ? [effectiveSellerCode]
+            : null;
+
+        var rendimiento = (await metaRepository.ObtenerRendimientoRealAsync(targetYear, monthStart, monthEnd, sellerFilter, cancellationToken))
+            ?? RendimientoRealResultado.Empty;
+        var currency = rendimiento.VentasPorDivisionMes.Select(x => x.Moneda).FirstOrDefault()
+            ?? rendimiento.CobrosPorMes.Select(x => x.Moneda).FirstOrDefault()
+            ?? ((effectiveSellerCode ?? string.Empty).StartsWith("GT", StringComparison.OrdinalIgnoreCase) ? "GTQ" : "USD");
+
+        var totalSales = rendimiento.VentasPorDivisionMes.Sum(x => x.Ventas);
+        var totalBudget = rendimiento.VentasPorDivisionMes.Sum(x => x.Presupuesto);
+        var salesPending = Math.Max(0m, totalBudget - totalSales);
+        var salesPct = totalBudget > 0 ? Math.Round(totalSales / totalBudget * 100m, 1) : 0m;
+
+        var totalCollections = rendimiento.CobrosPorMes.Sum(x => x.Cobros);
+        var totalCollectionsBudget = rendimiento.CobrosPorMes.Sum(x => x.PresupuestoCobros);
+        var hasCollectionsBudget = totalCollectionsBudget > 0m;
+
+        // Si SAGCobrosRegional1 no tiene cobros para este vendedor (ej. El Salvador), sumar cobros reales aplicados del periodo
+        if (rendimiento.CobrosPorMes.Count == 0 && !string.IsNullOrWhiteSpace(effectiveSellerCode))
+        {
+            var periodStartUtc = new DateTime(targetYear, monthStart, 1, 0, 0, 0, DateTimeKind.Utc);
+            var periodEndUtc = new DateTime(targetYear, monthEnd, 1, 0, 0, 0, DateTimeKind.Utc).AddMonths(1).AddTicks(-1);
+            var customers = (await clienteRepository.ObtenerTodosAsync(cancellationToken))
+                .Where(c => string.Equals(c.Vendedor?.Trim(), effectiveSellerCode, StringComparison.OrdinalIgnoreCase))
+                .Select(c => c.CodCliente)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            if (customers.Count > 0)
+            {
+                var payments = (await cobroRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
+                totalCollections = payments
+                    .Where(p => p.Status == PaymentStatus.Applied &&
+                                customers.Contains(p.CodCliente) &&
+                                p.CreatedAt >= periodStartUtc &&
+                                p.CreatedAt <= periodEndUtc)
+                    .Sum(p => p.Monto);
+            }
+        }
+
+        var divisions = rendimiento.VentasPorDivisionMes
+            .GroupBy(x => x.DivisionCodigo, StringComparer.OrdinalIgnoreCase)
+            .Select(g =>
+            {
+                var code = g.Key.ToUpperInvariant();
+                var v = g.Sum(x => x.Ventas);
+                var p = g.Sum(x => x.Presupuesto);
+                return new
+                {
+                    code,
+                    name = GetDivisionDisplayName(code),
+                    sales = Math.Round(v, 2),
+                    budget = Math.Round(p, 2),
+                    pending = Math.Round(Math.Max(0m, p - v), 2),
+                    percentage = p > 0 ? Math.Round(v / p * 100m, 1) : 0m
+                };
+            })
+            .Where(d => d.sales > 0 || d.budget > 0)
+            .OrderByDescending(d => d.budget)
+            .ThenByDescending(d => d.sales)
+            .ToList();
+
+        var months = Enumerable.Range(monthStart, monthEnd - monthStart + 1)
+            .Select(m =>
+            {
+                var v = rendimiento.VentasPorDivisionMes.Where(x => x.Mes == m).Sum(x => x.Ventas);
+                var p = rendimiento.VentasPorDivisionMes.Where(x => x.Mes == m).Sum(x => x.Presupuesto);
+                var c = rendimiento.CobrosPorMes.Where(x => x.Mes == m).Sum(x => x.Cobros);
+                var cp = rendimiento.CobrosPorMes.Where(x => x.Mes == m).Sum(x => x.PresupuestoCobros);
+                return new
+                {
+                    month = m,
+                    label = GetMonthLabel(m),
+                    sales = Math.Round(v, 2),
+                    budget = Math.Round(p, 2),
+                    percentage = p > 0 ? Math.Round(v / p * 100m, 1) : 0m,
+                    collections = Math.Round(c, 2),
+                    collectionsBudget = Math.Round(cp, 2)
+                };
+            })
+            .ToList();
+
+        return Ok(new
+        {
+            success = true,
+            message = "Resumen de metas obtenido.",
+            data = new
+            {
+                periodType,
+                periodLabel,
+                year = targetYear,
+                monthStart,
+                monthEnd,
+                currency,
+                sellerCode = effectiveSellerCode ?? string.Empty,
+                sales = new
+                {
+                    achieved = Math.Round(totalSales, 2),
+                    budget = Math.Round(totalBudget, 2),
+                    pending = Math.Round(salesPending, 2),
+                    percentage = salesPct
+                },
+                collections = new
+                {
+                    achieved = Math.Round(totalCollections, 2),
+                    budget = Math.Round(totalCollectionsBudget, 2),
+                    hasBudget = hasCollectionsBudget,
+                    pending = hasCollectionsBudget ? Math.Round(Math.Max(0m, totalCollectionsBudget - totalCollections), 2) : 0m,
+                    percentage = hasCollectionsBudget ? Math.Round(totalCollections / totalCollectionsBudget * 100m, 1) : 0m
+                },
+                divisions,
+                months
+            }
+        });
+    }
+
+    private static string GetDivisionDisplayName(string code) => code.Trim().ToUpperInvariant() switch
+    {
+        "AGR" or "A" => "Agrícola",
+        "VET" or "V" => "Veterinaria",
+        "IND" or "I" => "Industrial",
+        "PRO" or "P" => "Proyectos",
+        "TAL" or "T" => "Talleres",
+        "COM" or "C" => "Comercial",
+        _ => code
+    };
+
+    private static string GetMonthLabel(int month) => month switch
+    {
+        1 => "Enero",
+        2 => "Febrero",
+        3 => "Marzo",
+        4 => "Abril",
+        5 => "Mayo",
+        6 => "Junio",
+        7 => "Julio",
+        8 => "Agosto",
+        9 => "Septiembre",
+        10 => "Octubre",
+        11 => "Noviembre",
+        12 => "Diciembre",
+        _ => $"Mes {month}"
+    };
 
     [Authorize(Roles = "Admin,Gerente,Supervisor")]
     [HttpGet("approvals")]
