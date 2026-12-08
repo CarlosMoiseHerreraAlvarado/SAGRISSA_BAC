@@ -79,6 +79,24 @@ namespace Sagrisa.Infrastructure.Repositories
                 Rol = "Cliente",
                 IsActive = true,
                 IsOfflineCapable = false
+            },
+            new Usuario
+            {
+                Id = Guid.Parse("66666666-6666-6666-6666-666666666666"),
+                Pin = "66666",
+                PinHash = null,
+                Nombre = "Promotor Demo SAGRISA",
+                Division = "Ventas",
+                Pais = "El Salvador",
+                CodVendedor = null,
+                Cargo = "Promotor de tienda",
+                Email = "promotor.demo@sagrisa.com",
+                Cambiado = "N",
+                Dui = "00666666-6",
+                DocPersonal = "DOC005",
+                Rol = "Promotor",
+                IsActive = true,
+                IsOfflineCapable = false
             }
         ];
 

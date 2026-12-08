@@ -7,7 +7,8 @@ namespace Sagrisa.Domain.Enums
         Supervisor = 3,
         Gerente = 4,
         Director = 5,
-        Admin = 6
+        Admin = 6,
+        Promotor = 7
     }
 
     public enum OrderStatus
