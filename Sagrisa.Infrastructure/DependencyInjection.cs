@@ -1,6 +1,10 @@
+using Azure.Core;
+using Azure.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using Microsoft.Graph;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Application.Interfaces.Security;
 using Sagrisa.Application.Interfaces.Services;
@@ -11,6 +15,7 @@ using Sagrisa.Infrastructure.Repositories;
 using Sagrisa.Infrastructure.Repositories.SqlServer;
 using Sagrisa.Infrastructure.Security;
 using Sagrisa.Infrastructure.Services;
+using Sagrisa.Infrastructure.Services.Microsoft365;
 
 namespace Sagrisa.Infrastructure
 {
@@ -23,6 +28,84 @@ namespace Sagrisa.Infrastructure
             services.Configure<JwtSettings>(configuration.GetSection(JwtSettings.SectionName));
             services.Configure<MicrosoftGraphSettings>(configuration.GetSection(MicrosoftGraphSettings.SectionName));
             services.Configure<PwaStorageSettings>(configuration.GetSection(PwaStorageSettings.SectionName));
+
+            var microsoft365Section = configuration.GetSection(Microsoft365Options.SectionName);
+            services.AddOptions<Microsoft365Options>()
+                .Bind(microsoft365Section)
+                .Validate(options => !options.Graph.Enabled ||
+                    (!string.IsNullOrWhiteSpace(options.Graph.TenantId) &&
+                     !string.IsNullOrWhiteSpace(options.Graph.ClientId) &&
+                     !string.IsNullOrWhiteSpace(options.Graph.ClientSecret)),
+                    "Microsoft365:Graph requiere TenantId, ClientId y ClientSecret cuando está habilitado.")
+                .Validate(options => !options.Graph.Enabled ||
+                    Microsoft365Options.IsValidRequestTimeout(options.Graph.RequestTimeout),
+                    "Microsoft365:Graph:RequestTimeout debe ser mayor que cero y no superar 10 minutos.")
+                .Validate(options => !options.Outlook.Enabled ||
+                    (options.Graph.Enabled && !string.IsNullOrWhiteSpace(options.Outlook.SenderUserId)),
+                    "Microsoft365:Outlook requiere Graph habilitado y SenderUserId.")
+                .Validate(options => !options.SharePoint.Enabled ||
+                    (options.Graph.Enabled &&
+                     !string.IsNullOrWhiteSpace(options.SharePoint.DriveId) &&
+                     options.SharePoint.MaximumSimpleUploadSizeBytes > 0 &&
+                     options.SharePoint.MaximumSimpleUploadSizeBytes <= Microsoft365Options.GraphSimpleUploadMaximumSizeBytes),
+                    "Microsoft365:SharePoint requiere Graph, DriveId y un máximo de carga simple entre 1 y 250 MB.")
+                .Validate(options => !options.TeamsWorkflow.Enabled ||
+                    (options.TeamsWorkflow.IsAllowedWorkflowUrl(options.TeamsWorkflow.WorkflowUrl) &&
+                     Microsoft365Options.IsValidRequestTimeout(options.TeamsWorkflow.RequestTimeout)),
+                    "Microsoft365:TeamsWorkflow requiere una URL HTTPS en AllowedHosts y un timeout válido cuando está habilitado.")
+                .ValidateOnStart();
+
+            var microsoft365Options = new Microsoft365Options();
+            microsoft365Section.Bind(microsoft365Options);
+
+            if (microsoft365Options.Graph.Enabled)
+            {
+                services.AddSingleton<TokenCredential>(provider =>
+                {
+                    var graphOptions = provider.GetRequiredService<IOptions<Microsoft365Options>>().Value.Graph;
+                    return new ClientSecretCredential(
+                        graphOptions.TenantId,
+                        graphOptions.ClientId,
+                        graphOptions.ClientSecret);
+                });
+                services.AddSingleton<HttpClient>(_ =>
+                {
+                    var httpClient = Microsoft365GraphHttpClientFactory.Create();
+                    httpClient.Timeout = Timeout.InfiniteTimeSpan;
+                    return httpClient;
+                });
+                services.AddSingleton(provider => new GraphServiceClient(
+                    provider.GetRequiredService<HttpClient>(),
+                    provider.GetRequiredService<TokenCredential>(),
+                    ["https://graph.microsoft.com/.default"]));
+            }
+
+            if (microsoft365Options.Graph.Enabled && microsoft365Options.Outlook.Enabled)
+            {
+                services.AddScoped<IOutlookEmailSender, GraphOutlookEmailSender>();
+            }
+
+            if (microsoft365Options.Graph.Enabled && microsoft365Options.SharePoint.Enabled)
+            {
+                services.AddScoped<ISharePointDocumentStore, GraphSharePointDocumentStore>();
+            }
+
+            if (microsoft365Options.TeamsWorkflow.Enabled)
+            {
+                services.AddSingleton<ITeamsWorkflowNotifier>(provider =>
+                {
+                    var handler = new SocketsHttpHandler
+                    {
+                        AllowAutoRedirect = false,
+                        PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+                    };
+                    var httpClient = new HttpClient(handler, disposeHandler: true);
+                    httpClient.Timeout = Timeout.InfiniteTimeSpan;
+                    return new TeamsWorkflowNotifier(
+                        httpClient,
+                        provider.GetRequiredService<IOptions<Microsoft365Options>>());
+                });
+            }
             var pwaStorageConn = configuration["PwaStorage:ConnectionString"];
             if (!string.IsNullOrWhiteSpace(pwaStorageConn))
             {

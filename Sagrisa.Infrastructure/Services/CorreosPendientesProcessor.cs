@@ -5,6 +5,7 @@ using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Sagrisa.Application.DTOs.Microsoft365;
 using Sagrisa.Application.Interfaces.Services;
 using Sagrisa.Infrastructure.Configuration;
 using Sagrisa.Infrastructure.Persistence;
@@ -25,7 +26,8 @@ public sealed class CorreosPendientesProcessor(
     SagrisaDbContext db,
     IGraphEmailSender emailSender,
     IOptions<MicrosoftGraphSettings> options,
-    ILogger<CorreosPendientesProcessor> logger)
+    ILogger<CorreosPendientesProcessor> logger,
+    IOutlookEmailSender? outlookEmailSender = null)
 {
     private readonly MicrosoftGraphSettings _settings = options.Value;
 
@@ -123,12 +125,26 @@ ORDER BY Id ASC;";
 
                         foreach (var recipient in recipients)
                         {
-                            await emailSender.SendHtmlEmailAsync(
-                                recipient!,
-                                _settings.BccRecipients ?? [],
-                                subject,
-                                html,
-                                cancellationToken);
+                            if (outlookEmailSender is not null)
+                            {
+                                await outlookEmailSender.SendAsync(
+                                    new OutlookEmailRequest(
+                                        Recipients: [recipient!],
+                                        Subject: subject,
+                                        Body: html,
+                                        IsHtml: true,
+                                        BccRecipients: _settings.BccRecipients ?? []),
+                                    cancellationToken);
+                            }
+                            else
+                            {
+                                await emailSender.SendHtmlEmailAsync(
+                                    recipient!,
+                                    _settings.BccRecipients ?? [],
+                                    subject,
+                                    html,
+                                    cancellationToken);
+                            }
                         }
 
                         sent++;
