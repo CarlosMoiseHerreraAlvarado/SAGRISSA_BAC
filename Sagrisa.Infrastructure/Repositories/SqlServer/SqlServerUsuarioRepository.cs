@@ -173,12 +173,47 @@ public sealed class SqlServerUsuarioRepository(SagrisaDbContext db) : IUsuarioRe
         }
 
         await using var checkCmd = conn.CreateCommand();
-        checkCmd.CommandText = "SELECT CASE WHEN OBJECT_ID('dbo.UsuariosMovil', 'U') IS NOT NULL THEN 1 ELSE 0 END";
-        var hasNative = Convert.ToInt32(await checkCmd.ExecuteScalarAsync(cancellationToken)) == 1;
+        checkCmd.CommandText = @"
+SELECT
+    CASE WHEN OBJECT_ID('dbo.UsuariosMovil', 'U') IS NOT NULL THEN 1 ELSE 0 END,
+    CASE WHEN OBJECT_ID('dbo.UsuariosMovil_Nueva', 'U') IS NOT NULL THEN 1 ELSE 0 END;";
+        bool hasNative = false, hasNativeNueva = false;
+        await using (var checkReader = await checkCmd.ExecuteReaderAsync(cancellationToken))
+        {
+            if (await checkReader.ReadAsync(cancellationToken))
+            {
+                hasNative = checkReader.GetInt32(0) == 1;
+                hasNativeNueva = checkReader.GetInt32(1) == 1;
+            }
+        }
         if (!hasNative) return null;
 
+        var unionNuevaSql = hasNativeNueva ? @"
+    UNION ALL
+
+    SELECT
+        2 AS SourcePriority,
+        LTRIM(RTRIM(Pin)) AS Pin,
+        LTRIM(RTRIM(Nombre)) AS Nombre,
+        LTRIM(RTRIM(Division)) AS Division,
+        LTRIM(RTRIM(Pais)) AS Pais,
+        LTRIM(RTRIM(CodVendedor)) AS CodVendedor,
+        LTRIM(RTRIM(Cargo)) AS Cargo,
+        LTRIM(RTRIM(email)) AS Email,
+        LTRIM(RTRIM(Cambiado)) AS Cambiado,
+        LTRIM(RTRIM(Dui)) AS Dui,
+        LTRIM(RTRIM(DocPersonal)) AS DocPersonal,
+        FechaSesion,
+        LTRIM(RTRIM(GerenciadoPor)) AS GerenciadoPor,
+        LTRIM(RTRIM(SupervisadoPor)) AS SupervisadoPor,
+        LTRIM(RTRIM(Rol)) AS Rol
+    FROM dbo.UsuariosMovil_Nueva
+    WHERE Nombre IS NOT NULL AND LTRIM(RTRIM(Nombre)) <> ''
+      AND UPPER(LTRIM(RTRIM(Nombre))) NOT LIKE '%PRUEBA%'
+      AND Pin IS NOT NULL AND LTRIM(RTRIM(Pin)) <> ''" : string.Empty;
+
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = @"
+        cmd.CommandText = $@"
 WITH RawStaff AS (
     SELECT
         1 AS SourcePriority,
@@ -199,30 +234,7 @@ WITH RawStaff AS (
     FROM dbo.UsuariosMovil
     WHERE Nombre IS NOT NULL AND LTRIM(RTRIM(Nombre)) <> ''
       AND Pin IS NOT NULL AND LTRIM(RTRIM(Pin)) <> ''
-
-    UNION ALL
-
-    SELECT
-        2 AS SourcePriority,
-        LTRIM(RTRIM(Pin)) AS Pin,
-        LTRIM(RTRIM(Nombre)) AS Nombre,
-        LTRIM(RTRIM(Division)) AS Division,
-        LTRIM(RTRIM(Pais)) AS Pais,
-        LTRIM(RTRIM(CodVendedor)) AS CodVendedor,
-        LTRIM(RTRIM(Cargo)) AS Cargo,
-        LTRIM(RTRIM(email)) AS Email,
-        LTRIM(RTRIM(Cambiado)) AS Cambiado,
-        LTRIM(RTRIM(Dui)) AS Dui,
-        LTRIM(RTRIM(DocPersonal)) AS DocPersonal,
-        FechaSesion,
-        LTRIM(RTRIM(GerenciadoPor)) AS GerenciadoPor,
-        LTRIM(RTRIM(SupervisadoPor)) AS SupervisadoPor,
-        LTRIM(RTRIM(Rol)) AS Rol
-    FROM dbo.UsuariosMovil_Nueva
-    WHERE OBJECT_ID('dbo.UsuariosMovil_Nueva', 'U') IS NOT NULL
-      AND Nombre IS NOT NULL AND LTRIM(RTRIM(Nombre)) <> ''
-      AND UPPER(LTRIM(RTRIM(Nombre))) NOT LIKE '%PRUEBA%'
-      AND Pin IS NOT NULL AND LTRIM(RTRIM(Pin)) <> ''
+{unionNuevaSql}
 )
 SELECT
     Pin, Nombre, Division, Pais, CodVendedor, Cargo, Email, Cambiado,

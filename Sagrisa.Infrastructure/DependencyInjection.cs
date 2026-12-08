@@ -22,6 +22,16 @@ namespace Sagrisa.Infrastructure
         {
             services.Configure<JwtSettings>(configuration.GetSection(JwtSettings.SectionName));
             services.Configure<MicrosoftGraphSettings>(configuration.GetSection(MicrosoftGraphSettings.SectionName));
+            services.Configure<PwaStorageSettings>(configuration.GetSection(PwaStorageSettings.SectionName));
+            var pwaStorageConn = configuration["PwaStorage:ConnectionString"];
+            if (!string.IsNullOrWhiteSpace(pwaStorageConn))
+            {
+                services.AddSingleton<IPwaMetadataStore, AzureTablePwaMetadataStore>();
+            }
+            else
+            {
+                services.AddSingleton<IPwaMetadataStore, InMemoryPwaMetadataStore>();
+            }
             services.AddScoped<CorreosPendientesProcessor>();
             var databaseProvider = configuration["Database:Provider"] ?? "SqlServer";
             if (string.Equals(databaseProvider, "InMemory", StringComparison.OrdinalIgnoreCase))

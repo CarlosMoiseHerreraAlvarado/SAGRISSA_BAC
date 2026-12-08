@@ -20,6 +20,16 @@ public sealed class MicrosoftGraphSettings
     public string SenderEmail { get; set; } = "iabot@sagrisa.com";
 
     /// <summary>
+    /// URL base de Microsoft Entra ID (parametrizable para simulador en QA).
+    /// </summary>
+    public string AuthorityBaseUrl { get; set; } = "https://login.microsoftonline.com";
+
+    /// <summary>
+    /// URL base de Microsoft Graph (parametrizable para simulador en QA).
+    /// </summary>
+    public string GraphBaseUrl { get; set; } = "https://graph.microsoft.com";
+
+    /// <summary>
     /// Países habilitados para envío real de correo. Los demás se marcan como procesados sin envío,
     /// replicando la regla actual de SAG.ProcesarCorreosPendientes y permitiendo activar otros países sin cambiar código.
     /// </summary>

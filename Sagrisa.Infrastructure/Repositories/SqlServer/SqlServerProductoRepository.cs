@@ -1,4 +1,5 @@
-﻿using Microsoft.EntityFrameworkCore;
+﻿using System.Data;
+using Microsoft.EntityFrameworkCore;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
@@ -8,18 +9,20 @@ namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
 public sealed class SqlServerProductoRepository(SagrisaDbContext db) : IProductoRepository
 {
-    public Task<IReadOnlyCollection<Producto>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
-        => ObtenerQuery().OrderBy(x => x.Nombre).ToListAsync(cancellationToken)
-            .ContinueWith(x => (IReadOnlyCollection<Producto>)x.Result, cancellationToken);
+    public async Task<IReadOnlyCollection<Producto>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
+    {
+        var query = await ObtenerQueryAsync(cancellationToken);
+        return await query.OrderBy(x => x.Nombre).ToListAsync(cancellationToken);
+    }
 
     public async Task<PagedResult<Producto>> ObtenerPaginadoAsync(int pageNumber, int pageSize, string? familia, bool? soloActivos, string? query, CancellationToken cancellationToken = default)
     {
-        var source = ObtenerQuery();
+        var source = await ObtenerQueryAsync(cancellationToken);
         if (!string.IsNullOrWhiteSpace(familia) && !string.Equals(familia, "Todos", StringComparison.OrdinalIgnoreCase))
         {
             var fam = familia.Trim();
-            source = source.Where(x => 
-                x.Familia == fam || 
+            source = source.Where(x =>
+                x.Familia == fam ||
                 x.Division == fam ||
                 (fam.StartsWith("Agri", StringComparison.OrdinalIgnoreCase) && (x.Familia.Contains("Agri") || x.Division == "A")) ||
                 (fam.StartsWith("Vet", StringComparison.OrdinalIgnoreCase) && (x.Familia.Contains("Vet") || x.Division == "V")) ||
@@ -55,11 +58,17 @@ public sealed class SqlServerProductoRepository(SagrisaDbContext db) : IProducto
         };
     }
 
-    public Task<Producto?> ObtenerPorCodigoAsync(string codigo, CancellationToken cancellationToken = default)
-        => ObtenerQuery().FirstOrDefaultAsync(x => x.Codigo == codigo.Trim(), cancellationToken);
+    public async Task<Producto?> ObtenerPorCodigoAsync(string codigo, CancellationToken cancellationToken = default)
+    {
+        var source = await ObtenerQueryAsync(cancellationToken);
+        return await source.FirstOrDefaultAsync(x => x.Codigo == codigo.Trim(), cancellationToken);
+    }
 
-    public Task<Producto?> ObtenerPorIdAsync(Guid id, CancellationToken cancellationToken = default)
-        => ObtenerQuery().FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
+    public async Task<Producto?> ObtenerPorIdAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        var source = await ObtenerQueryAsync(cancellationToken);
+        return await source.FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
+    }
 
     public async Task<Producto> CrearAsync(Producto producto, CancellationToken cancellationToken = default)
     {
@@ -80,6 +89,98 @@ public sealed class SqlServerProductoRepository(SagrisaDbContext db) : IProducto
         await db.SaveChangesAsync(cancellationToken);
         return current;
     }
-    private IQueryable<Producto> ObtenerQuery() => db.Productos.AsNoTracking();
-}
 
+    private async Task<IQueryable<Producto>> ObtenerQueryAsync(CancellationToken cancellationToken)
+    {
+        if (!db.Database.IsSqlServer())
+            return db.Productos.AsNoTracking();
+
+        var conn = db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+            await conn.OpenAsync(cancellationToken);
+
+        var hasExistencias = await ObjectExistsAsync(conn, "dbo.SAGMovilExistencias", cancellationToken);
+        if (!hasExistencias)
+            return db.Productos.AsNoTracking();
+
+        var hasLotes = await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasLote", cancellationToken);
+
+        var sql = hasLotes
+            ? @"
+SELECT
+    CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(e.CodProducto)) + '_' + RTRIM(LTRIM(ISNULL(e.Bodega, 'CENTRAL'))))) AS id,
+    RTRIM(LTRIM(e.CodProducto))                                                 AS codigo,
+    RTRIM(LTRIM(ISNULL(e.NomProducto, '')))                                     AS nombre,
+    RTRIM(LTRIM(ISNULL(e.NomProducto, '')))                                     AS descripcion,
+    CASE UPPER(RTRIM(LTRIM(ISNULL(e.Division, ''))))
+        WHEN 'A' THEN N'Agrícola'
+        WHEN 'V' THEN N'Veterinaria'
+        WHEN 'I' THEN N'Industrial y Servicios'
+        WHEN 'P' THEN N'Proyectos'
+        WHEN 'T' THEN N'Talleres'
+        ELSE N'General'
+    END                                                                         AS familia,
+    UPPER(RTRIM(LTRIM(ISNULL(e.Division, 'G'))))                                AS division,
+    UPPER(RTRIM(LTRIM(ISNULL(e.Division, 'G'))))                                AS clase,
+    CONVERT(datetime2(3), l.FechaVto)                                           AS fecha_vencimiento,
+    RTRIM(LTRIM(l.LOTNUMBR))                                                    AS lote,
+    N'UNIDAD'                                                                   AS presentacion,
+    CONVERT(decimal(18,2), ISNULL(e.Pbase, 0))                                  AS precio,
+    CONVERT(int, ISNULL(e.Existencia, 0))                                       AS stock,
+    ISNULL(RTRIM(LTRIM(e.Bodega)), N'Bodega Central')                           AS bodega,
+    CONVERT(bit, 1)                                                             AS activo,
+    SYSUTCDATETIME()                                                            AS created_at
+FROM dbo.SAGMovilExistencias e
+OUTER APPLY (
+    SELECT TOP 1 LOTNUMBR, FechaVto
+    FROM dbo.SAGMovilExistenciasLote l
+    WHERE l.CodProducto = e.CodProducto
+      AND l.Bodega = e.Bodega
+      AND l.LOTNUMBR IS NOT NULL
+      AND RTRIM(LTRIM(l.LOTNUMBR)) <> ''
+    ORDER BY l.FechaVto DESC, l.SaldoLote DESC
+) l"
+            : @"
+SELECT
+    CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(e.CodProducto)) + '_' + RTRIM(LTRIM(ISNULL(e.Bodega, 'CENTRAL'))))) AS id,
+    RTRIM(LTRIM(e.CodProducto))                                                 AS codigo,
+    RTRIM(LTRIM(ISNULL(e.NomProducto, '')))                                     AS nombre,
+    RTRIM(LTRIM(ISNULL(e.NomProducto, '')))                                     AS descripcion,
+    CASE UPPER(RTRIM(LTRIM(ISNULL(e.Division, ''))))
+        WHEN 'A' THEN N'Agrícola'
+        WHEN 'V' THEN N'Veterinaria'
+        WHEN 'I' THEN N'Industrial y Servicios'
+        WHEN 'P' THEN N'Proyectos'
+        WHEN 'T' THEN N'Talleres'
+        ELSE N'General'
+    END                                                                         AS familia,
+    UPPER(RTRIM(LTRIM(ISNULL(e.Division, 'G'))))                                AS division,
+    UPPER(RTRIM(LTRIM(ISNULL(e.Division, 'G'))))                                AS clase,
+    CONVERT(datetime2(3), NULL)                                                 AS fecha_vencimiento,
+    CONVERT(nvarchar(100), NULL)                                                AS lote,
+    N'UNIDAD'                                                                   AS presentacion,
+    CONVERT(decimal(18,2), ISNULL(e.Pbase, 0))                                  AS precio,
+    CONVERT(int, ISNULL(e.Existencia, 0))                                       AS stock,
+    ISNULL(RTRIM(LTRIM(e.Bodega)), N'Bodega Central')                           AS bodega,
+    CONVERT(bit, 1)                                                             AS activo,
+    SYSUTCDATETIME()                                                            AS created_at
+FROM dbo.SAGMovilExistencias e";
+
+        return db.Productos.FromSqlRaw(sql).AsNoTracking();
+    }
+
+    private static async Task<bool> ObjectExistsAsync(
+        System.Data.Common.DbConnection conn,
+        string objectName,
+        CancellationToken cancellationToken)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT CASE WHEN OBJECT_ID(@name) IS NOT NULL THEN 1 ELSE 0 END";
+        var pName = cmd.CreateParameter();
+        pName.ParameterName = "@name";
+        pName.Value = objectName;
+        cmd.Parameters.Add(pName);
+        var obj = await cmd.ExecuteScalarAsync(cancellationToken);
+        return obj != null && Convert.ToInt32(obj) == 1;
+    }
+}

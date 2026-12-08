@@ -1,9 +1,12 @@
 ﻿using System.Data;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Sagrisa.Application.DTOs.Cobros;
 using Sagrisa.Application.Interfaces.Repositories;
+using Sagrisa.Application.Interfaces.Services;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
 using Sagrisa.Domain.Enums;
@@ -11,33 +14,55 @@ using Sagrisa.Infrastructure.Persistence;
 
 namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
-public sealed class SqlServerCobroRepository(SagrisaDbContext db) : ICobroRepository
+/// <summary>
+/// Repositorio 100 % nativo sobre dbo.CalenReportCobros, dbo.CalenReportFacturas,
+/// dbo.CalenlEvidenciaCobrosFactura y dbo.CorrelativosApp (0 % DDL en Movil).
+/// La idempotencia atómica se gestiona mediante IPwaMetadataStore (Azure Table Storage).
+/// </summary>
+public sealed class SqlServerCobroRepository(
+    SagrisaDbContext db,
+    IPwaMetadataStore metadataStore) : ICobroRepository
 {
+    private const string IdemCategory = "cobro";
+
     public async Task<IReadOnlyCollection<Cobro>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
-        => await db.Cobros.AsNoTracking().OrderByDescending(x => x.CreatedAt).ToListAsync(cancellationToken);
+    {
+        if (!db.Database.IsSqlServer())
+            return await db.Cobros.AsNoTracking().OrderByDescending(x => x.CreatedAt).ToListAsync(cancellationToken);
+
+        var conn = await OpenConnectionAsync(cancellationToken);
+        if (!await ObjectExistsAsync(conn, "dbo.CalenReportCobros", cancellationToken))
+            return [];
+
+        return await LoadNativeCobrosAsync(conn, null, null, null, null, cancellationToken);
+    }
 
     public async Task<PagedResult<Cobro>> ObtenerPaginadoAsync(int pageNumber, int pageSize, string? codCliente, string? codVendedor, CancellationToken cancellationToken = default)
     {
         var page = Math.Max(1, pageNumber);
         var size = Math.Clamp(pageSize, 1, 200);
-        var source = db.Cobros.AsNoTracking();
-        if (!string.IsNullOrWhiteSpace(codCliente))
-            source = source.Where(x => x.CodCliente == codCliente.Trim());
-        if (!string.IsNullOrWhiteSpace(codVendedor))
-            source = source.Where(x => x.CodVendedor == codVendedor.Trim());
 
-        var total = await source.CountAsync(cancellationToken);
-        var items = await source.OrderByDescending(x => x.CreatedAt)
-            .Skip((page - 1) * size)
-            .Take(size)
-            .ToListAsync(cancellationToken);
+        if (!db.Database.IsSqlServer())
+        {
+            var source = db.Cobros.AsNoTracking();
+            if (!string.IsNullOrWhiteSpace(codCliente)) source = source.Where(x => x.CodCliente == codCliente.Trim());
+            if (!string.IsNullOrWhiteSpace(codVendedor)) source = source.Where(x => x.CodVendedor == codVendedor.Trim());
+            var totalMem = await source.CountAsync(cancellationToken);
+            var itemsMem = await source.OrderByDescending(x => x.CreatedAt).Skip((page - 1) * size).Take(size).ToListAsync(cancellationToken);
+            return new PagedResult<Cobro> { Items = itemsMem, PageNumber = page, PageSize = size, TotalCount = totalMem };
+        }
 
+        var conn = await OpenConnectionAsync(cancellationToken);
+        if (!await ObjectExistsAsync(conn, "dbo.CalenReportCobros", cancellationToken))
+            return new PagedResult<Cobro> { Items = [], PageNumber = page, PageSize = size, TotalCount = 0 };
+
+        var all = await LoadNativeCobrosAsync(conn, codCliente, codVendedor, null, null, cancellationToken);
         return new PagedResult<Cobro>
         {
-            Items = items,
+            Items = all.Skip((page - 1) * size).Take(size).ToList(),
             PageNumber = page,
             PageSize = size,
-            TotalCount = total
+            TotalCount = all.Count
         };
     }
 
@@ -46,205 +71,439 @@ public sealed class SqlServerCobroRepository(SagrisaDbContext db) : ICobroReposi
         var page = Math.Max(1, pageNumber);
         var size = Math.Clamp(pageSize, 1, 200);
         if (codClientes is null || codClientes.Count == 0)
-        {
             return new PagedResult<Cobro> { Items = [], PageNumber = page, PageSize = size, TotalCount = 0 };
-        }
 
         var normalized = codClientes
             .Where(c => !string.IsNullOrWhiteSpace(c))
             .Select(c => c.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         if (normalized.Count == 0)
-        {
             return new PagedResult<Cobro> { Items = [], PageNumber = page, PageSize = size, TotalCount = 0 };
-        }
 
-        var source = db.Cobros.AsNoTracking().Where(x => normalized.Contains(x.CodCliente));
-        if (!string.IsNullOrWhiteSpace(codVendedor))
+        if (!db.Database.IsSqlServer())
         {
-            source = source.Where(x => x.CodVendedor == codVendedor.Trim());
+            var source = db.Cobros.AsNoTracking().Where(x => normalized.Contains(x.CodCliente));
+            if (!string.IsNullOrWhiteSpace(codVendedor)) source = source.Where(x => x.CodVendedor == codVendedor.Trim());
+            var totalMem = await source.CountAsync(cancellationToken);
+            var itemsMem = await source.OrderByDescending(x => x.CreatedAt).Skip((page - 1) * size).Take(size).ToListAsync(cancellationToken);
+            return new PagedResult<Cobro> { Items = itemsMem, PageNumber = page, PageSize = size, TotalCount = totalMem };
         }
 
-        var total = await source.CountAsync(cancellationToken);
-        var items = await source.OrderByDescending(x => x.CreatedAt)
-            .Skip((page - 1) * size)
-            .Take(size)
-            .ToListAsync(cancellationToken);
+        var conn = await OpenConnectionAsync(cancellationToken);
+        if (!await ObjectExistsAsync(conn, "dbo.CalenReportCobros", cancellationToken))
+            return new PagedResult<Cobro> { Items = [], PageNumber = page, PageSize = size, TotalCount = 0 };
+
+        var all = (await LoadNativeCobrosAsync(conn, null, codVendedor, null, null, cancellationToken))
+            .Where(x => normalized.Contains(x.CodCliente))
+            .ToList();
 
         return new PagedResult<Cobro>
         {
-            Items = items,
+            Items = all.Skip((page - 1) * size).Take(size).ToList(),
             PageNumber = page,
             PageSize = size,
-            TotalCount = total
+            TotalCount = all.Count
         };
     }
 
-    public Task<Cobro?> ObtenerPorIdAsync(Guid id, CancellationToken cancellationToken = default)
-        => db.Cobros.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
+    public async Task<Cobro?> ObtenerPorIdAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        if (!db.Database.IsSqlServer())
+            return await db.Cobros.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
+
+        var conn = await OpenConnectionAsync(cancellationToken);
+        if (!await ObjectExistsAsync(conn, "dbo.CalenReportCobros", cancellationToken))
+            return null;
+
+        var corr = await metadataStore.GetIdempotencyReferenceAsync(IdemCategory, id, cancellationToken);
+        if (!string.IsNullOrWhiteSpace(corr))
+        {
+            var byCorr = await LoadNativeCobrosAsync(conn, null, null, corr, null, cancellationToken);
+            var first = byCorr.FirstOrDefault();
+            if (first is not null)
+            {
+                first.Id = id;
+                return first;
+            }
+        }
+
+        var all = await LoadNativeCobrosAsync(conn, null, null, null, null, cancellationToken);
+        return all.FirstOrDefault(x => x.Id == id);
+    }
 
     public async Task<Cobro?> BuscarDuplicadoAsync(Guid? id, Guid facturaId, string? referencia, CancellationToken cancellationToken = default)
     {
-        var refTrim = string.IsNullOrWhiteSpace(referencia) ? null : referencia.Trim();
-        if (id.HasValue && refTrim is not null)
+        if (!db.Database.IsSqlServer())
         {
-            return await db.Cobros.AsNoTracking()
-                .FirstOrDefaultAsync(x => x.Id == id.Value || (x.FacturaId == facturaId && x.Referencia == refTrim), cancellationToken);
+            var refTrim = string.IsNullOrWhiteSpace(referencia) ? null : referencia.Trim();
+            if (id.HasValue && refTrim is not null)
+                return await db.Cobros.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id.Value || (x.FacturaId == facturaId && x.Referencia == refTrim), cancellationToken);
+            if (id.HasValue)
+                return await db.Cobros.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id.Value, cancellationToken);
+            if (refTrim is not null)
+                return await db.Cobros.AsNoTracking().FirstOrDefaultAsync(x => x.FacturaId == facturaId && x.Referencia == refTrim, cancellationToken);
+            return null;
         }
+
         if (id.HasValue)
         {
-            return await db.Cobros.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id.Value, cancellationToken);
+            var found = await ObtenerPorIdAsync(id.Value, cancellationToken);
+            if (found is not null) return found;
         }
-        if (refTrim is not null)
+
+        if (!string.IsNullOrWhiteSpace(referencia))
         {
-            return await db.Cobros.AsNoTracking().FirstOrDefaultAsync(x => x.FacturaId == facturaId && x.Referencia == refTrim, cancellationToken);
+            var corr = ExtractCorrelativo(referencia) ?? referencia.Trim();
+            var conn = await OpenConnectionAsync(cancellationToken);
+            if (await ObjectExistsAsync(conn, "dbo.CalenReportCobros", cancellationToken))
+            {
+                var matches = await LoadNativeCobrosAsync(conn, null, null, corr, null, cancellationToken);
+                var match = matches.FirstOrDefault(x => x.FacturaId == facturaId || string.Equals(x.Referencia, referencia.Trim(), StringComparison.OrdinalIgnoreCase));
+                if (match is not null) return match;
+            }
         }
+
         return null;
     }
 
     public async Task<Cobro> CrearAsync(Cobro cobro, CancellationToken cancellationToken = default)
     {
         if (cobro.Id == Guid.Empty) cobro.Id = Guid.NewGuid();
-        db.Cobros.Add(cobro);
-        try
+        if (!db.Database.IsSqlServer())
         {
+            db.Cobros.Add(cobro);
             await db.SaveChangesAsync(cancellationToken);
             return cobro;
         }
-        catch (DbUpdateException)
-        {
-            db.Entry(cobro).State = EntityState.Detached;
-            var existing = await db.Cobros.AsNoTracking().FirstOrDefaultAsync(x =>
-                x.Id == cobro.Id || (cobro.Referencia != null && x.FacturaId == cobro.FacturaId && x.Referencia == cobro.Referencia), cancellationToken);
-            if (existing is not null) return existing;
-            throw;
-        }
+
+        var existing = await ObtenerPorIdAsync(cobro.Id, cancellationToken);
+        if (existing is not null) return existing;
+
+        var cmd = new CalenReciboCommand(
+            IdempotencyId: cobro.Id,
+            CodCliente: cobro.CodCliente,
+            NombreCliente: cobro.CodCliente,
+            CodVendedor: cobro.CodVendedor ?? string.Empty,
+            MontoTotal: cobro.Monto,
+            MontoLetras: cobro.Monto.ToString("0.00", CultureInfo.InvariantCulture),
+            Observaciones: cobro.Notas ?? string.Empty,
+            Correo: string.Empty,
+            Latitud: null,
+            Longitud: null,
+            FirmaClienteBytes: null,
+            FirmaVendedorBytes: null,
+            ComprobanteRutaPrincipal: cobro.ComprobanteUrl,
+            FirmaDataUrlPrincipal: cobro.FirmaUrl,
+            Lineas:
+            [
+                new CalenFacturaLineaCommand(
+                    CobroItem: new GuidCobroPair(cobro.Id, cobro.FacturaId, cobro.Monto, cobro.MetodoPago, cobro.Referencia),
+                    NumFactura: cobro.NumFactura,
+                    SaldoInicial: cobro.Monto,
+                    MontoAbono: cobro.Monto,
+                    SaldoFinal: 0m,
+                    TipoPagoNombre: cobro.MetodoPago.ToString(),
+                    Banco: null,
+                    Identificador: "1")
+            ],
+            Evidencias: []);
+
+        var res = await RegistrarReciboAsync(cmd, cancellationToken);
+        return res.Cobros.FirstOrDefault() ?? cobro;
     }
 
     public async Task<CalenReciboResult> RegistrarReciboAsync(CalenReciboCommand command, CancellationToken cancellationToken = default)
     {
-        var strategy = db.Database.CreateExecutionStrategy();
-        return await strategy.ExecuteAsync(async () =>
+        if (!db.Database.IsSqlServer())
         {
-            var existing = await db.Cobros.AsNoTracking().FirstOrDefaultAsync(x => x.Id == command.IdempotencyId, cancellationToken);
-            if (existing is not null)
-            {
-                var corrExistente = ExtractCorrelativo(existing.Referencia) ?? existing.Referencia ?? string.Empty;
-                var prefix = string.IsNullOrWhiteSpace(corrExistente) ? null : $"{corrExistente}|";
-                var related = prefix is not null
-                    ? await db.Cobros.AsNoTracking().Where(x => x.Referencia != null && x.Referencia.StartsWith(prefix)).ToListAsync(cancellationToken)
-                    : [existing];
-                return new CalenReciboResult(corrExistente, true, related.Count > 0 ? related : [existing]);
-            }
+            var existingMem = await db.Cobros.AsNoTracking().FirstOrDefaultAsync(x => x.Id == command.IdempotencyId, cancellationToken);
+            if (existingMem is not null)
+                return new CalenReciboResult(ExtractCorrelativo(existingMem.Referencia) ?? existingMem.Referencia ?? string.Empty, true, [existingMem]);
 
-            await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
-
-            // Segunda verificación dentro de la transacción para evitar condición de carrera en POST x2 simultáneo
-            var insideTxExisting = await db.Cobros.AsNoTracking().FirstOrDefaultAsync(x => x.Id == command.IdempotencyId, cancellationToken);
-            if (insideTxExisting is not null)
-            {
-                await transaction.RollbackAsync(cancellationToken);
-                var corrExistente = ExtractCorrelativo(insideTxExisting.Referencia) ?? insideTxExisting.Referencia ?? string.Empty;
-                return new CalenReciboResult(corrExistente, true, [insideTxExisting]);
-            }
-
-            string correlativo;
-            if (db.Database.IsSqlServer())
-            {
-                var conn = db.Database.GetDbConnection();
-                var dbTx = transaction.GetDbTransaction();
-                correlativo = await ObtenerYReservarCorrelativoCobroSqlServerAsync(conn, dbTx, cancellationToken);
-                await InsertarTablasCalenSqlServerAsync(conn, dbTx, correlativo, command, cancellationToken);
-            }
-            else
-            {
-                correlativo = $"CI{DateTime.UtcNow:yyMMddHHmm}";
-            }
-
-            var created = new List<Cobro>(command.Lineas.Count);
-            var now = DateTime.UtcNow;
-            foreach (var linea in command.Lineas)
-            {
-                var refCompuesta = string.IsNullOrWhiteSpace(linea.CobroItem.Referencia)
-                    ? $"{correlativo}|{linea.Identificador}"
-                    : $"{correlativo}|{linea.Identificador}|{linea.CobroItem.Referencia}";
-                if (refCompuesta.Length > 100) refCompuesta = refCompuesta[..100];
-
-                var cobro = new Cobro
-                {
-                    Id = linea.CobroItem.CobroId,
-                    FacturaId = linea.CobroItem.FacturaId,
-                    NumFactura = linea.NumFactura,
-                    CodCliente = command.CodCliente,
-                    CodVendedor = command.CodVendedor,
-                    Monto = linea.MontoAbono,
-                    MetodoPago = linea.CobroItem.MetodoPago,
-                    Referencia = refCompuesta,
-                    ComprobanteUrl = command.ComprobanteRutaPrincipal,
-                    FirmaUrl = command.FirmaDataUrlPrincipal,
-                    Status = PaymentStatus.Pending,
-                    Notas = command.Observaciones,
-                    CreatedAt = now
-                };
-                db.Cobros.Add(cobro);
-                created.Add(cobro);
-            }
-
+            var corrMem = $"CI{DateTime.UtcNow:yyMMddHHmm}";
+            var createdMem = BuildCobrosFromCommand(command, corrMem, DateTime.UtcNow);
+            db.Cobros.AddRange(createdMem);
             await db.SaveChangesAsync(cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
-            return new CalenReciboResult(correlativo, false, created);
-        });
+            return new CalenReciboResult(corrMem, false, createdMem);
+        }
+
+        // 1. Reserva atómica de idempotencia en IPwaMetadataStore (Azure Table Storage)
+        var reserved = await metadataStore.TryReserveIdempotencyAsync(IdemCategory, command.IdempotencyId, "PENDING", cancellationToken);
+        if (!reserved)
+        {
+            var corrExistente = await metadataStore.GetIdempotencyReferenceAsync(IdemCategory, command.IdempotencyId, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(corrExistente) && !string.Equals(corrExistente, "PENDING", StringComparison.Ordinal))
+            {
+                var connRead = await OpenConnectionAsync(cancellationToken);
+                var existingLines = await ObjectExistsAsync(connRead, "dbo.CalenReportCobros", cancellationToken)
+                    ? await LoadNativeCobrosAsync(connRead, null, null, corrExistente, null, cancellationToken)
+                    : [];
+                if (existingLines.Count > 0)
+                {
+                    existingLines[0].Id = command.IdempotencyId;
+                    return new CalenReciboResult(corrExistente, true, existingLines);
+                }
+                return new CalenReciboResult(corrExistente, true, BuildCobrosFromCommand(command, corrExistente, DateTime.UtcNow));
+            }
+        }
+
+        var strategy = db.Database.CreateExecutionStrategy();
+        try
+        {
+            return await strategy.ExecuteAsync(async () =>
+            {
+                var conn = await OpenConnectionAsync(cancellationToken);
+                await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
+                var dbTx = transaction.GetDbTransaction();
+
+                var correlativo = await ObtenerYReservarCorrelativoCobroSqlServerAsync(conn, dbTx, cancellationToken);
+                await InsertarTablasCalenSqlServerAsync(conn, dbTx, correlativo, command, cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+
+                await metadataStore.UpdateIdempotencyReferenceAsync(IdemCategory, command.IdempotencyId, correlativo, cancellationToken);
+                foreach (var linea in command.Lineas)
+                {
+                    if (linea.CobroItem.CobroId != command.IdempotencyId)
+                        await metadataStore.UpdateIdempotencyReferenceAsync(IdemCategory, linea.CobroItem.CobroId, correlativo, cancellationToken);
+                }
+
+                var created = BuildCobrosFromCommand(command, correlativo, DateTime.UtcNow);
+                return new CalenReciboResult(correlativo, false, created);
+            });
+        }
+        catch
+        {
+            if (reserved)
+                await metadataStore.ReleaseIdempotencyAsync(IdemCategory, command.IdempotencyId, cancellationToken);
+            throw;
+        }
     }
 
     public async Task<Cobro?> AplicarAsync(Guid id, CancellationToken cancellationToken = default)
     {
-        var strategy = db.Database.CreateExecutionStrategy();
-        return await strategy.ExecuteAsync(async () =>
+        if (!db.Database.IsSqlServer())
         {
-            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-            var cobro = await db.Cobros.FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
-            if (cobro is null)
-            {
-                await transaction.RollbackAsync(cancellationToken);
-                return null;
-            }
-            if (cobro.Status == PaymentStatus.Applied)
-            {
-                await transaction.CommitAsync(cancellationToken);
-                return cobro;
-            }
-
-            var factura = await db.Facturas.FirstOrDefaultAsync(x => x.Id == cobro.FacturaId, cancellationToken);
-            if (factura is null || cobro.Monto <= 0 || cobro.Monto > factura.Saldo)
-            {
-                await transaction.RollbackAsync(cancellationToken);
-                return null;
-            }
-
-            factura.Saldo -= cobro.Monto;
-            factura.Status = factura.Saldo == 0 ? InvoiceStatus.Paid : InvoiceStatus.Partial;
-            var cliente = await db.Clientes.FirstOrDefaultAsync(x => x.CodCliente == cobro.CodCliente, cancellationToken);
-            if (cliente is not null)
-            {
-                cliente.TotalDeuda = Math.Max(0, cliente.TotalDeuda - cobro.Monto);
-                cliente.SaldoCredito = cliente.MontoCredito - cliente.TotalDeuda;
-            }
-            cobro.Status = PaymentStatus.Applied;
+            var cobroMem = await db.Cobros.FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
+            if (cobroMem is null) return null;
+            cobroMem.Status = PaymentStatus.Applied;
             await db.SaveChangesAsync(cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
-            return cobro;
-        });
+            return cobroMem;
+        }
+
+        var cobro = await ObtenerPorIdAsync(id, cancellationToken);
+        if (cobro is null) return null;
+        if (cobro.Status == PaymentStatus.Applied) return cobro;
+
+        var ok = await ActualizarEstadoAsync(id, PaymentStatus.Applied, cancellationToken);
+        if (!ok) return null;
+        cobro.Status = PaymentStatus.Applied;
+        return cobro;
     }
 
     public async Task<bool> ActualizarEstadoAsync(Guid id, PaymentStatus status, CancellationToken cancellationToken = default)
     {
-        var cobro = await db.Cobros.FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
-        if (cobro is null) return false;
-        cobro.Status = status;
-        await db.SaveChangesAsync(cancellationToken);
-        return true;
+        if (!db.Database.IsSqlServer())
+        {
+            var cobroMem = await db.Cobros.FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
+            if (cobroMem is null) return false;
+            cobroMem.Status = status;
+            await db.SaveChangesAsync(cancellationToken);
+            return true;
+        }
+
+        var conn = await OpenConnectionAsync(cancellationToken);
+        if (!await ObjectExistsAsync(conn, "dbo.CalenReportCobros", cancellationToken))
+            return false;
+
+        var corr = await metadataStore.GetIdempotencyReferenceAsync(IdemCategory, id, cancellationToken);
+        if (string.IsNullOrWhiteSpace(corr))
+        {
+            var match = (await LoadNativeCobrosAsync(conn, null, null, null, null, cancellationToken))
+                .FirstOrDefault(x => x.Id == id);
+            corr = ExtractCorrelativo(match?.Referencia) ?? match?.Referencia;
+        }
+
+        if (string.IsNullOrWhiteSpace(corr)) return false;
+
+        var nativeEstado = status switch
+        {
+            PaymentStatus.Applied => "APLICADO",
+            PaymentStatus.Rejected => "ANULADO",
+            _ => "PENDIENTE"
+        };
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE dbo.CalenReportCobros SET Estado = @Estado WHERE RTRIM(Correlativo) = @Corr;";
+        AddParam(cmd, "@Estado", nativeEstado);
+        AddParam(cmd, "@Corr", corr.Trim());
+        var rows = await cmd.ExecuteNonQueryAsync(cancellationToken);
+        return rows > 0;
+    }
+
+    private static List<Cobro> BuildCobrosFromCommand(CalenReciboCommand command, string correlativo, DateTime now)
+    {
+        var created = new List<Cobro>(command.Lineas.Count);
+        foreach (var linea in command.Lineas)
+        {
+            var refCompuesta = string.IsNullOrWhiteSpace(linea.CobroItem.Referencia)
+                ? $"{correlativo}|{linea.Identificador}"
+                : $"{correlativo}|{linea.Identificador}|{linea.CobroItem.Referencia}";
+            if (refCompuesta.Length > 100) refCompuesta = refCompuesta[..100];
+
+            created.Add(new Cobro
+            {
+                Id = linea.CobroItem.CobroId,
+                FacturaId = linea.CobroItem.FacturaId,
+                NumFactura = linea.NumFactura,
+                CodCliente = command.CodCliente,
+                CodVendedor = command.CodVendedor,
+                Monto = linea.MontoAbono,
+                MetodoPago = linea.CobroItem.MetodoPago,
+                Referencia = refCompuesta,
+                ComprobanteUrl = command.ComprobanteRutaPrincipal,
+                FirmaUrl = command.FirmaDataUrlPrincipal,
+                Status = PaymentStatus.Pending,
+                Notas = command.Observaciones,
+                CreatedAt = now
+            });
+        }
+        return created;
+    }
+
+    private static async Task<List<Cobro>> LoadNativeCobrosAsync(
+        System.Data.Common.DbConnection conn,
+        string? codCliente,
+        string? codVendedor,
+        string? correlativo,
+        int? top,
+        CancellationToken cancellationToken)
+    {
+        var hasFacturas = await ObjectExistsAsync(conn, "dbo.CalenReportFacturas", cancellationToken);
+        var filters = new List<string>();
+        using var cmd = conn.CreateCommand();
+
+        if (!string.IsNullOrWhiteSpace(codCliente))
+        {
+            filters.Add("RTRIM(c.CodigoCliente) = @CodCliente");
+            AddParam(cmd, "@CodCliente", codCliente.Trim());
+        }
+        if (!string.IsNullOrWhiteSpace(codVendedor))
+        {
+            filters.Add("RTRIM(c.CodigoVendedor) = @CodVendedor");
+            AddParam(cmd, "@CodVendedor", codVendedor.Trim());
+        }
+        if (!string.IsNullOrWhiteSpace(correlativo))
+        {
+            filters.Add("RTRIM(c.Correlativo) = @Corr");
+            AddParam(cmd, "@Corr", correlativo.Trim());
+        }
+
+        var where = filters.Count > 0 ? $" WHERE {string.Join(" AND ", filters)}" : string.Empty;
+        var topClause = top.HasValue ? $"TOP ({top.Value}) " : string.Empty;
+
+        cmd.CommandText = hasFacturas
+            ? $@"
+SELECT {topClause}
+    RTRIM(ISNULL(c.Correlativo, '')) AS Correlativo,
+    RTRIM(ISNULL(c.CodigoCliente, '')) AS CodigoCliente,
+    RTRIM(ISNULL(c.CodigoVendedor, '')) AS CodigoVendedor,
+    c.Fecha,
+    RTRIM(ISNULL(c.Montototal, '0')) AS Montototal,
+    RTRIM(ISNULL(c.Estado, 'PENDIENTE')) AS Estado,
+    RTRIM(ISNULL(c.Observaciones, '')) AS Observaciones,
+    RTRIM(ISNULL(f.Factura, '')) AS Factura,
+    ISNULL(f.MontoAbono, 0) AS MontoAbono,
+    RTRIM(ISNULL(f.Identificador, '1')) AS Identificador
+FROM dbo.CalenReportCobros c
+LEFT JOIN dbo.CalenReportFacturas f ON RTRIM(f.Correlativo) = RTRIM(c.Correlativo){where}
+ORDER BY c.Fecha DESC, c.Correlativo DESC;"
+            : $@"
+SELECT {topClause}
+    RTRIM(ISNULL(c.Correlativo, '')) AS Correlativo,
+    RTRIM(ISNULL(c.CodigoCliente, '')) AS CodigoCliente,
+    RTRIM(ISNULL(c.CodigoVendedor, '')) AS CodigoVendedor,
+    c.Fecha,
+    RTRIM(ISNULL(c.Montototal, '0')) AS Montototal,
+    RTRIM(ISNULL(c.Estado, 'PENDIENTE')) AS Estado,
+    RTRIM(ISNULL(c.Observaciones, '')) AS Observaciones,
+    '' AS Factura,
+    CONVERT(decimal(18,2), 0) AS Abono,
+    '1' AS Identificador
+FROM dbo.CalenReportCobros c{where}
+ORDER BY c.Fecha DESC, c.Correlativo DESC;";
+
+        var list = new List<Cobro>();
+        using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var corr = reader.GetString(0);
+            var cli = reader.GetString(1);
+            var vend = reader.GetString(2);
+            var fecha = reader.IsDBNull(3) ? DateTime.UtcNow : reader.GetDateTime(3);
+            var totalHeader = decimal.TryParse(reader.GetString(4), NumberStyles.Any, CultureInfo.InvariantCulture, out var th) ? th : 0m;
+            var estadoRaw = reader.GetString(5);
+            var obs = reader.GetString(6);
+            var numFactura = reader.GetString(7);
+            var abono = reader.IsDBNull(8) ? 0m : Convert.ToDecimal(reader.GetValue(8));
+            var ident = reader.GetString(9);
+
+            var monto = abono > 0 ? abono : totalHeader;
+            var facturaId = !string.IsNullOrWhiteSpace(numFactura)
+                ? CreateDeterministicGuid($"{numFactura}_{cli}")
+                : Guid.Empty;
+
+            list.Add(new Cobro
+            {
+                Id = CreateDeterministicGuid($"sagrisa-cobro:{corr}:{ident}:{numFactura}"),
+                FacturaId = facturaId,
+                NumFactura = numFactura,
+                CodCliente = cli,
+                CodVendedor = vend,
+                Monto = monto,
+                MetodoPago = PaymentMethod.Efectivo,
+                Referencia = string.IsNullOrWhiteSpace(ident) ? corr : $"{corr}|{ident}",
+                Status = MapNativePaymentStatus(estadoRaw),
+                Notas = obs,
+                CreatedAt = fecha
+            });
+        }
+
+        return list;
+    }
+
+    private async Task<System.Data.Common.DbConnection> OpenConnectionAsync(CancellationToken cancellationToken)
+    {
+        var conn = db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+            await conn.OpenAsync(cancellationToken);
+        return conn;
+    }
+
+    private static async Task<bool> ObjectExistsAsync(
+        System.Data.Common.DbConnection conn,
+        string objectName,
+        CancellationToken cancellationToken)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT CASE WHEN OBJECT_ID(@name) IS NOT NULL THEN 1 ELSE 0 END";
+        AddParam(cmd, "@name", objectName);
+        var obj = await cmd.ExecuteScalarAsync(cancellationToken);
+        return obj != null && Convert.ToInt32(obj) == 1;
+    }
+
+    private static PaymentStatus MapNativePaymentStatus(string? estado) => (estado ?? string.Empty).Trim().ToUpperInvariant() switch
+    {
+        "APLICADO" or "APPLIED" or "PROCESADO" or "PAGADO" => PaymentStatus.Applied,
+        "ANULADO" or "RECHAZADO" or "REJECTED" => PaymentStatus.Rejected,
+        _ => PaymentStatus.Pending
+    };
+
+    private static Guid CreateDeterministicGuid(string input)
+    {
+        var hash = MD5.HashData(Encoding.UTF8.GetBytes(input));
+        return new Guid(hash);
     }
 
     private static async Task<string> ObtenerYReservarCorrelativoCobroSqlServerAsync(

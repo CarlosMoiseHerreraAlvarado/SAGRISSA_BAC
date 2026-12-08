@@ -878,8 +878,7 @@ public sealed class ManagementController(
                     status = decision,
                     comment = request.Comment,
                     numFact,
-                    userName,
-                    spInvoked = "[SAG].[InsertAutorizacion]"
+                    userName
                 }),
                 IpAddress = HttpContext.Connection.RemoteIpAddress,
                 UserAgent = Request.Headers.UserAgent.ToString()

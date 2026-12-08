@@ -50,89 +50,147 @@ public sealed class CorreosPendientesProcessor(
         var pendingItems = new List<(int Id, decimal NumPedido, string Pais)>();
         var batchSize = Math.Clamp(_settings.BatchSize, 1, 100);
 
-        using (var selectCmd = connection.CreateCommand())
+        const string lockResource = "Sagrisa_CorreosPendientes_Worker";
+        var lockResult = await AcquireSessionAppLockAsync(connection, lockResource, cancellationToken);
+        if (lockResult < 0)
         {
-            selectCmd.CommandText = @"
+            logger.LogInformation(
+                "Omitiendo tick de CorreosPendientes: sp_getapplock retornó {LockResult} para recurso '{Resource}'.",
+                lockResult,
+                lockResource);
+            return new CorreosBatchResult(0, 0, 0, 0);
+        }
+
+        try
+        {
+            using (var selectCmd = connection.CreateCommand())
+            {
+                selectCmd.CommandText = @"
 SELECT TOP (@BatchSize) Id, NumPedido, RTRIM(ISNULL(Pais, N'')) AS Pais
 FROM dbo.CorreosPendientes WITH (READPAST)
 WHERE Procesado = 0
 ORDER BY Id ASC;";
-            AddParam(selectCmd, "@BatchSize", batchSize);
+                AddParam(selectCmd, "@BatchSize", batchSize);
 
-            using var reader = await selectCmd.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                pendingItems.Add((
-                    reader.GetInt32(0),
-                    reader.GetDecimal(1),
-                    reader.GetString(2).Trim()
-                ));
-            }
-        }
-
-        if (pendingItems.Count == 0)
-            return new CorreosBatchResult(0, 0, 0, 0);
-
-        int processed = 0, sent = 0, skipped = 0, errors = 0;
-
-        foreach (var item in pendingItems)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            try
-            {
-                if (!IsCountryEnabled(item.Pais))
+                using var reader = await selectCmd.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
                 {
+                    pendingItems.Add((
+                        reader.GetInt32(0),
+                        reader.GetDecimal(1),
+                        reader.GetString(2).Trim()
+                    ));
+                }
+            }
+
+            if (pendingItems.Count == 0)
+                return new CorreosBatchResult(0, 0, 0, 0);
+
+            int processed = 0, sent = 0, skipped = 0, errors = 0;
+
+            foreach (var item in pendingItems)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                try
+                {
+                    if (!IsCountryEnabled(item.Pais))
+                    {
+                        await MarkProcessedAsync(connection, item.Id, cancellationToken);
+                        processed++;
+                        skipped++;
+                        continue;
+                    }
+
+                    var currentOrders = await LoadOrderWithSellerEmailAsync(connection, item.NumPedido, item.Pais, cancellationToken);
+                    var pendingOrders = await LoadPendingOrdersForGpAsync(connection, item.NumPedido, item.Pais, cancellationToken);
+
+                    if (currentOrders.Count > 0)
+                    {
+                        var subject = $"Pedido Móvil No: {item.NumPedido.ToString("0", CultureInfo.InvariantCulture)}";
+                        var html = BuildPedidoEmailHtml(item.NumPedido, currentOrders, pendingOrders);
+
+                        var recipients = currentOrders
+                            .Select(x => x.EmailVendedor)
+                            .Where(x => !string.IsNullOrWhiteSpace(x))
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .ToList();
+
+                        if (recipients.Count == 0)
+                        {
+                            throw new InvalidOperationException($"El vendedor del pedido {item.NumPedido:0} ({item.Pais}) no tiene correo configurado en dbo.UsuariosMovil.");
+                        }
+
+                        foreach (var recipient in recipients)
+                        {
+                            await emailSender.SendHtmlEmailAsync(
+                                recipient!,
+                                _settings.BccRecipients ?? [],
+                                subject,
+                                html,
+                                cancellationToken);
+                        }
+
+                        sent++;
+                    }
+
                     await MarkProcessedAsync(connection, item.Id, cancellationToken);
                     processed++;
-                    skipped++;
-                    continue;
                 }
-
-                var currentOrders = await LoadOrderWithSellerEmailAsync(connection, item.NumPedido, item.Pais, cancellationToken);
-                var pendingOrders = await LoadPendingOrdersForGpAsync(connection, item.NumPedido, item.Pais, cancellationToken);
-
-                if (currentOrders.Count > 0)
+                catch (Exception ex)
                 {
-                    var subject = $"Pedido Móvil No: {item.NumPedido.ToString("0", CultureInfo.InvariantCulture)}";
-                    var html = BuildPedidoEmailHtml(item.NumPedido, currentOrders, pendingOrders);
-
-                    var recipients = currentOrders
-                        .Select(x => x.EmailVendedor)
-                        .Where(x => !string.IsNullOrWhiteSpace(x))
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .ToList();
-
-                    if (recipients.Count == 0)
-                    {
-                        throw new InvalidOperationException($"El vendedor del pedido {item.NumPedido:0} ({item.Pais}) no tiene correo configurado en dbo.UsuariosMovil.");
-                    }
-
-                    foreach (var recipient in recipients)
-                    {
-                        await emailSender.SendHtmlEmailAsync(
-                            recipient!,
-                            _settings.BccRecipients ?? [],
-                            subject,
-                            html,
-                            cancellationToken);
-                    }
-
-                    sent++;
+                    errors++;
+                    logger.LogWarning(ex, "Error procesando CorreosPendientes Id={Id} NumPedido={NumPedido} Pais={Pais}", item.Id, item.NumPedido, item.Pais);
+                    await RecordErrorAsync(connection, item.Id, ex.Message, cancellationToken);
                 }
+            }
 
-                await MarkProcessedAsync(connection, item.Id, cancellationToken);
-                processed++;
-            }
-            catch (Exception ex)
-            {
-                errors++;
-                logger.LogWarning(ex, "Error procesando CorreosPendientes Id={Id} NumPedido={NumPedido} Pais={Pais}", item.Id, item.NumPedido, item.Pais);
-                await RecordErrorAsync(connection, item.Id, ex.Message, cancellationToken);
-            }
+            return new CorreosBatchResult(processed, sent, skipped, errors);
         }
+        finally
+        {
+            await ReleaseSessionAppLockAsync(connection, lockResource);
+        }
+    }
 
-        return new CorreosBatchResult(processed, sent, skipped, errors);
+    private static async Task<int> AcquireSessionAppLockAsync(
+        System.Data.Common.DbConnection connection,
+        string resource,
+        CancellationToken cancellationToken)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = @"
+DECLARE @res int;
+EXEC @res = sys.sp_getapplock
+    @Resource = @Resource,
+    @LockMode = N'Exclusive',
+    @LockOwner = N'Session',
+    @LockTimeout = 0;
+SELECT @res;";
+        AddParam(cmd, "@Resource", resource);
+        var obj = await cmd.ExecuteScalarAsync(cancellationToken);
+        return obj is null || obj == DBNull.Value ? -999 : Convert.ToInt32(obj);
+    }
+
+    private async Task ReleaseSessionAppLockAsync(
+        System.Data.Common.DbConnection connection,
+        string resource)
+    {
+        try
+        {
+            if (connection.State != ConnectionState.Open) return;
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = @"
+EXEC sys.sp_releaseapplock
+    @Resource = @Resource,
+    @LockOwner = N'Session';";
+            AddParam(cmd, "@Resource", resource);
+            await cmd.ExecuteNonQueryAsync(CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "No se pudo liberar sp_releaseapplock para '{Resource}'.", resource);
+        }
     }
 
     public bool IsCountryEnabled(string? pais)

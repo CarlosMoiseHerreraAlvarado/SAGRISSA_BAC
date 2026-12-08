@@ -66,7 +66,10 @@ public sealed class MicrosoftGraphEmailSender : IGraphEmailSender
             saveToSentItems = false
         };
 
-        var endpoint = $"https://graph.microsoft.com/v1.0/users/{Uri.EscapeDataString(_settings.SenderEmail.Trim())}/sendMail";
+        var graphBase = string.IsNullOrWhiteSpace(_settings.GraphBaseUrl)
+            ? "https://graph.microsoft.com"
+            : _settings.GraphBaseUrl.Trim().TrimEnd('/');
+        var endpoint = $"{graphBase}/v1.0/users/{Uri.EscapeDataString(_settings.SenderEmail.Trim())}/sendMail";
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
             Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
@@ -93,7 +96,10 @@ public sealed class MicrosoftGraphEmailSender : IGraphEmailSender
             if (!string.IsNullOrEmpty(_cachedToken) && DateTimeOffset.UtcNow < _tokenExpiresAt)
                 return _cachedToken;
 
-            var tokenEndpoint = $"https://login.microsoftonline.com/{Uri.EscapeDataString(_settings.TenantId.Trim())}/oauth2/v2.0/token";
+            var authorityBase = string.IsNullOrWhiteSpace(_settings.AuthorityBaseUrl)
+                ? "https://login.microsoftonline.com"
+                : _settings.AuthorityBaseUrl.Trim().TrimEnd('/');
+            var tokenEndpoint = $"{authorityBase}/{Uri.EscapeDataString(_settings.TenantId.Trim())}/oauth2/v2.0/token";
             using var form = new FormUrlEncodedContent(new Dictionary<string, string>
             {
                 ["client_id"] = _settings.ClientId.Trim(),

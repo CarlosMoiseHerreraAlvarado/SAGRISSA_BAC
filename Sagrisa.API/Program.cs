@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using System.Text;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -30,16 +31,16 @@ builder.Services.AddControllers();
 var jwtSection = builder.Configuration.GetSection(JwtSettings.SectionName);
 var jwtSettings = jwtSection.Get<JwtSettings>() ?? new JwtSettings();
 var databaseProvider = builder.Configuration["Database:Provider"] ?? "SqlServer";
-if (builder.Environment.IsProduction())
+if (!builder.Environment.IsDevelopment())
 {
     if (string.IsNullOrWhiteSpace(jwtSettings.SecretKey) || jwtSettings.SecretKey.Length < 32)
-        throw new InvalidOperationException("JwtSettings:SecretKey debe configurarse en producción y tener al menos 32 caracteres.");
+        throw new InvalidOperationException("JwtSettings:SecretKey debe configurarse fuera de Development y tener al menos 32 caracteres.");
     if (string.IsNullOrWhiteSpace(jwtSettings.Issuer) || string.IsNullOrWhiteSpace(jwtSettings.Audience))
-        throw new InvalidOperationException("JwtSettings:Issuer y JwtSettings:Audience son obligatorios en producción.");
+        throw new InvalidOperationException("JwtSettings:Issuer y JwtSettings:Audience son obligatorios fuera de Development.");
     if (string.Equals(databaseProvider, "InMemory", StringComparison.OrdinalIgnoreCase))
-        throw new InvalidOperationException("La API no puede usar Database:Provider=InMemory en producción.");
+        throw new InvalidOperationException("La API no puede usar Database:Provider=InMemory fuera de Development.");
     if (!string.Equals(databaseProvider, "SqlServer", StringComparison.OrdinalIgnoreCase))
-        throw new InvalidOperationException("Producción requiere Database:Provider=SqlServer.");
+        throw new InvalidOperationException("Staging y Producción requieren Database:Provider=SqlServer.");
 }
 var key = Encoding.UTF8.GetBytes(jwtSettings.SecretKey);
 
@@ -106,9 +107,12 @@ builder.Services.AddRateLimiter(options =>
 
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
     {
-        var key = httpContext.User.Identity?.Name
-            ?? httpContext.Connection.RemoteIpAddress?.ToString()
-            ?? "anonymous";
+        var subject = httpContext.User.FindFirstValue("sub")
+            ?? httpContext.User.FindFirstValue(ClaimTypes.NameIdentifier)
+            ?? httpContext.User.Identity?.Name;
+        var key = !string.IsNullOrWhiteSpace(subject)
+            ? $"sub:{subject}"
+            : $"ip:{httpContext.Connection.RemoteIpAddress?.ToString() ?? "anonymous"}";
         return RateLimitPartition.GetFixedWindowLimiter(
             partitionKey: key,
             factory: _ => new FixedWindowRateLimiterOptions
@@ -168,20 +172,21 @@ app.UseForwardedHeaders(new ForwardedHeadersOptions
 // 8. Middleware global de captura de excepciones
 app.UseMiddleware<ExceptionMiddleware>();
 
-// 9. Documentacion OpenAPI / Swagger en la raiz
-app.UseSwagger();
-app.UseSwaggerUI(c =>
+// 9. Documentacion OpenAPI / Swagger solo en Development o cuando Swagger:Enabled=true
+if (app.Environment.IsDevelopment() || builder.Configuration.GetValue<bool>("Swagger:Enabled"))
 {
-    c.SwaggerEndpoint("/swagger/v1/swagger.json", "SAGRISA API v1");
-    c.RoutePrefix = string.Empty;
-});
+    app.UseSwagger();
+    app.UseSwaggerUI(c =>
+    {
+        c.SwaggerEndpoint("/swagger/v1/swagger.json", "SAGRISA API v1");
+        c.RoutePrefix = string.Empty;
+    });
+}
 
-// 10. CORS y Control de Tráfico (Rate Limiting)
+// 10. CORS, Autenticacion, Rate Limiting (por claim sub tras autenticar) y Autorizacion
 app.UseCors();
-app.UseRateLimiter();
-
-// 11. Autenticacion y Autorizacion
 app.UseAuthentication();
+app.UseRateLimiter();
 app.UseAuthorization();
 
 // 12. Health Check Endpoint

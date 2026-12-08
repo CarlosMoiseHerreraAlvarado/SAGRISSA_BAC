@@ -12,11 +12,23 @@ public sealed class SqlServerMetaRepository(SagrisaDbContext db) : IMetaReposito
         DateTime periodoInicio,
         DateTime periodoFin,
         CancellationToken cancellationToken = default)
-        => await db.MetasComerciales.AsNoTracking()
+    {
+        if (db.Database.IsSqlServer())
+        {
+            var connection = db.Database.GetDbConnection();
+            if (connection.State != ConnectionState.Open)
+                await connection.OpenAsync(cancellationToken);
+
+            if (!await TableExistsAsync(connection, "dbo.metas_comerciales", cancellationToken))
+                return [];
+        }
+
+        return await db.MetasComerciales.AsNoTracking()
             .Where(x => x.PeriodoInicio >= periodoInicio.Date && x.PeriodoFin <= periodoFin.Date)
             .OrderBy(x => x.DivisionCodigo)
             .ThenBy(x => x.VendedorCodigo)
             .ToListAsync(cancellationToken);
+    }
 
     public async Task<RendimientoRealResultado> ObtenerRendimientoRealAsync(
         int ano,

@@ -107,4 +107,41 @@ public class MicrosoftGraphMailTests
         Assert.Contains("114153", html);
         Assert.Contains("1,250.50", html);
     }
+
+    [Fact]
+    public async Task MicrosoftGraphEmailSender_UsesCustomAuthorityAndGraphBaseUrls_ForQaSimulator()
+    {
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            if (req.RequestUri!.AbsoluteUri.Contains("/oauth2/v2.0/token"))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"access_token":"qa-token","expires_in":3600}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.Accepted);
+        });
+
+        var settings = Options.Create(new MicrosoftGraphSettings
+        {
+            Enabled = true,
+            TenantId = "qa-tenant",
+            ClientId = "qa-client",
+            ClientSecret = "qa-secret",
+            SenderEmail = "iabot@sagrisa.com",
+            AuthorityBaseUrl = "http://127.0.0.1:5099/auth/",
+            GraphBaseUrl = "http://127.0.0.1:5099/graph/"
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var sender = new MicrosoftGraphEmailSender(httpClient, settings);
+
+        await sender.SendHtmlEmailAsync("qa@sagrisa.com", [], "Test QA", "<p>OK</p>");
+
+        Assert.Equal(2, handler.Calls.Count);
+        Assert.Equal("http://127.0.0.1:5099/auth/qa-tenant/oauth2/v2.0/token", handler.Calls[0].Url);
+        Assert.Equal("http://127.0.0.1:5099/graph/v1.0/users/iabot%40sagrisa.com/sendMail", handler.Calls[1].Url);
+    }
 }

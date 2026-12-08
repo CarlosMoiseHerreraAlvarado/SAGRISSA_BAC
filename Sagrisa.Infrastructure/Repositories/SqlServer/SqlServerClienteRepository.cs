@@ -1,4 +1,5 @@
-﻿using Microsoft.EntityFrameworkCore;
+﻿using System.Data;
+using Microsoft.EntityFrameworkCore;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
@@ -8,13 +9,15 @@ namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
 public sealed class SqlServerClienteRepository(SagrisaDbContext db) : IClienteRepository
 {
-    public Task<IReadOnlyCollection<Cliente>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
-        => ObtenerQuery().OrderBy(x => x.NomCliente).ToListAsync(cancellationToken)
-            .ContinueWith(x => (IReadOnlyCollection<Cliente>)x.Result, cancellationToken);
+    public async Task<IReadOnlyCollection<Cliente>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
+    {
+        var query = await ObtenerQueryAsync(cancellationToken);
+        return await query.OrderBy(x => x.NomCliente).ToListAsync(cancellationToken);
+    }
 
     public async Task<PagedResult<Cliente>> ObtenerPaginadoAsync(int pageNumber, int pageSize, string? vendedor, string? query, CancellationToken cancellationToken = default)
     {
-        var source = ObtenerQuery();
+        var source = await ObtenerQueryAsync(cancellationToken);
         if (!string.IsNullOrWhiteSpace(vendedor))
             source = source.Where(x => x.Vendedor == vendedor.Trim());
 
@@ -42,16 +45,33 @@ public sealed class SqlServerClienteRepository(SagrisaDbContext db) : IClienteRe
         };
     }
 
-    public Task<Cliente?> ObtenerPorCodigoAsync(string codigo, CancellationToken cancellationToken = default)
-        => ObtenerQuery().FirstOrDefaultAsync(x => x.CodCliente == codigo.Trim(), cancellationToken);
+    public async Task<Cliente?> ObtenerPorCodigoAsync(string codigo, CancellationToken cancellationToken = default)
+    {
+        var source = await ObtenerQueryAsync(cancellationToken);
+        return await source.FirstOrDefaultAsync(x => x.CodCliente == codigo.Trim(), cancellationToken);
+    }
 
-    public Task<IReadOnlyCollection<Cliente>> ObtenerPorVendedorAsync(string codVendedor, CancellationToken cancellationToken = default)
-        => ObtenerQuery().Where(x => x.Vendedor == codVendedor.Trim()).OrderBy(x => x.NomCliente)
-            .ToListAsync(cancellationToken)
-            .ContinueWith(x => (IReadOnlyCollection<Cliente>)x.Result, cancellationToken);
+    public async Task<IReadOnlyCollection<Cliente>> ObtenerPorVendedorAsync(string codVendedor, CancellationToken cancellationToken = default)
+    {
+        var source = await ObtenerQueryAsync(cancellationToken);
+        return await source.Where(x => x.Vendedor == codVendedor.Trim())
+            .OrderBy(x => x.NomCliente)
+            .ToListAsync(cancellationToken);
+    }
 
     public async Task<bool> ActualizarDeudaAsync(string codCliente, decimal montoPagado, CancellationToken cancellationToken = default)
     {
+        if (db.Database.IsSqlServer())
+        {
+            var conn = db.Database.GetDbConnection();
+            if (conn.State != ConnectionState.Open)
+                await conn.OpenAsync(cancellationToken);
+
+            // En Movil virgen (0% DDL), dbo.clientes no es tabla escribible; Dynamics GP actualiza saldos vía CalenReportCobros.
+            if (!await ObjectExistsAsync(conn, "dbo.clientes", "U", cancellationToken))
+                return true;
+        }
+
         var cliente = await db.Clientes.FirstOrDefaultAsync(x => x.CodCliente == codCliente.Trim(), cancellationToken);
         if (cliente is null) return false;
 
@@ -61,6 +81,99 @@ public sealed class SqlServerClienteRepository(SagrisaDbContext db) : IClienteRe
         return true;
     }
 
-    private IQueryable<Cliente> ObtenerQuery() => db.Clientes.AsNoTracking();
-}
+    private async Task<IQueryable<Cliente>> ObtenerQueryAsync(CancellationToken cancellationToken)
+    {
+        if (!db.Database.IsSqlServer())
+            return db.Clientes.AsNoTracking();
 
+        var conn = db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+            await conn.OpenAsync(cancellationToken);
+
+        var hasSv = await ObjectExistsAsync(conn, "dbo.TClientes", null, cancellationToken);
+        var hasGt = await ObjectExistsAsync(conn, "dbo.TClientesGT", null, cancellationToken);
+        if (!hasSv && !hasGt)
+            return db.Clientes.AsNoTracking();
+
+        var parts = new List<string>(2);
+        if (hasSv)
+        {
+            parts.Add(@"
+SELECT
+    RTRIM(LTRIM(c.CodCliente))                                               AS cod_cliente,
+    CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(c.CodCliente))))  AS profile_id,
+    RTRIM(LTRIM(ISNULL(c.NomCliente, '')))                                   AS nom_cliente,
+    RTRIM(LTRIM(c.CodCliente))                                               AS dui,
+    RTRIM(LTRIM(c.Clase))                                                    AS clase,
+    RTRIM(LTRIM(c.Vendedor))                                                 AS vendedor,
+    RTRIM(LTRIM(c.Ciudad))                                                   AS ciudad,
+    RTRIM(LTRIM(c.Ciudad))                                                   AS direccion,
+    CONVERT(nvarchar(50), NULL)                                              AS telefono,
+    RTRIM(LTRIM(c.TPago))                                                    AS tpago,
+    CONVERT(int, ISNULL(c.INACTIVE, 0))                                      AS inactive,
+    CONVERT(int, ISNULL(c.HOLD, 0))                                          AS hold,
+    RTRIM(LTRIM(c.LPrecios))                                                 AS l_precios,
+    CONVERT(decimal(18,2), ISNULL(c.MontoCredito, 0))                        AS monto_credito,
+    CONVERT(decimal(18,2), ISNULL(c.TotalDeuda, 0))                          AS total_deuda,
+    CONVERT(decimal(18,2), ISNULL(c.SaldoCredito, 0))                        AS saldo_credito,
+    RTRIM(LTRIM(c.Correo))                                                   AS correo,
+    SYSUTCDATETIME()                                                         AS created_at
+FROM dbo.TClientes c
+WHERE ISNULL(c.INACTIVE, 0) <> 1 AND ISNULL(c.HOLD, 0) <> 1");
+        }
+
+        if (hasGt)
+        {
+            parts.Add(@"
+SELECT
+    RTRIM(LTRIM(c.CodCliente))                                               AS cod_cliente,
+    CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(c.CodCliente))))  AS profile_id,
+    RTRIM(LTRIM(ISNULL(c.NomCliente, '')))                                   AS nom_cliente,
+    RTRIM(LTRIM(c.CodCliente))                                               AS dui,
+    RTRIM(LTRIM(c.Clase))                                                    AS clase,
+    RTRIM(LTRIM(c.Vendedor))                                                 AS vendedor,
+    RTRIM(LTRIM(c.Ciudad))                                                   AS ciudad,
+    RTRIM(LTRIM(c.Ciudad))                                                   AS direccion,
+    CONVERT(nvarchar(50), NULL)                                              AS telefono,
+    RTRIM(LTRIM(c.TPago))                                                    AS tpago,
+    CONVERT(int, ISNULL(c.INACTIVE, 0))                                      AS inactive,
+    CONVERT(int, ISNULL(c.HOLD, 0))                                          AS hold,
+    RTRIM(LTRIM(c.Lprecios))                                                 AS l_precios,
+    CONVERT(decimal(18,2), ISNULL(c.MontoCredito, 0))                        AS monto_credito,
+    CONVERT(decimal(18,2), ISNULL(c.TotalDeuda, 0))                          AS total_deuda,
+    CONVERT(decimal(18,2), ISNULL(c.SaldoCredito, 0))                        AS saldo_credito,
+    RTRIM(LTRIM(c.Correo))                                                   AS correo,
+    SYSUTCDATETIME()                                                         AS created_at
+FROM dbo.TClientesGT c
+WHERE ISNULL(c.INACTIVE, 0) <> 1 AND ISNULL(c.HOLD, 0) <> 1");
+        }
+
+        var sql = string.Join("\nUNION ALL\n", parts);
+        return db.Clientes.FromSqlRaw(sql).AsNoTracking();
+    }
+
+    private static async Task<bool> ObjectExistsAsync(
+        System.Data.Common.DbConnection conn,
+        string objectName,
+        string? objectType,
+        CancellationToken cancellationToken)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = string.IsNullOrWhiteSpace(objectType)
+            ? "SELECT CASE WHEN OBJECT_ID(@name) IS NOT NULL THEN 1 ELSE 0 END"
+            : "SELECT CASE WHEN OBJECT_ID(@name, @type) IS NOT NULL THEN 1 ELSE 0 END";
+        var pName = cmd.CreateParameter();
+        pName.ParameterName = "@name";
+        pName.Value = objectName;
+        cmd.Parameters.Add(pName);
+        if (!string.IsNullOrWhiteSpace(objectType))
+        {
+            var pType = cmd.CreateParameter();
+            pType.ParameterName = "@type";
+            pType.Value = objectType;
+            cmd.Parameters.Add(pType);
+        }
+        var obj = await cmd.ExecuteScalarAsync(cancellationToken);
+        return obj != null && Convert.ToInt32(obj) == 1;
+    }
+}
