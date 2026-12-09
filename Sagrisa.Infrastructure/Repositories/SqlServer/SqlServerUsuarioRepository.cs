@@ -302,6 +302,50 @@ FROM RawStaff;";
         return deduplicated;
     }
 
+    public static string BuildNativeClientSelectSql(bool hasSv, bool hasGt, bool filterByIdentifier)
+    {
+        var joins = new List<string>(2);
+        var nameCandidates = new List<string>(4);
+        var emailCandidates = new List<string>(3) { "NULLIF(LTRIM(RTRIM(w.Correo)), '')" };
+
+        if (hasGt)
+        {
+            joins.Add("LEFT JOIN dbo.TClientesGT gt ON UPPER(LTRIM(RTRIM(w.CodCliente))) LIKE 'GT%' AND LTRIM(RTRIM(gt.CodCliente)) = LTRIM(RTRIM(w.CodCliente))");
+            nameCandidates.Add("NULLIF(LTRIM(RTRIM(gt.NomCliente)), '')");
+            emailCandidates.Add("NULLIF(LTRIM(RTRIM(gt.Correo)), '')");
+        }
+
+        if (hasSv)
+        {
+            joins.Add("LEFT JOIN dbo.TClientes sv ON UPPER(LTRIM(RTRIM(w.CodCliente))) NOT LIKE 'GT%' AND LTRIM(RTRIM(sv.CodCliente)) = LTRIM(RTRIM(w.CodCliente))");
+            nameCandidates.Add("NULLIF(LTRIM(RTRIM(sv.NomCliente)), '')");
+            emailCandidates.Add("NULLIF(LTRIM(RTRIM(sv.Correo)), '')");
+        }
+
+        nameCandidates.Add("NULLIF(LTRIM(RTRIM(w.Billing_Name)), '')");
+        nameCandidates.Add("LTRIM(RTRIM(w.CodCliente))");
+
+        var nombreExpr = $"COALESCE({string.Join(", ", nameCandidates)})";
+        var correoExpr = emailCandidates.Count > 1
+            ? $"COALESCE({string.Join(", ", emailCandidates)})"
+            : emailCandidates[0];
+        var joinSql = joins.Count > 0 ? "\n" + string.Join("\n", joins) : string.Empty;
+        var topSql = filterByIdentifier ? "TOP 1 " : string.Empty;
+        var idFilterSql = filterByIdentifier
+            ? "\n  AND (LTRIM(RTRIM(w.CodCliente)) = @id OR LTRIM(RTRIM(w.Dui)) = @id)"
+            : string.Empty;
+
+        return $@"
+SELECT {topSql}
+    LTRIM(RTRIM(w.CodCliente)) AS CodCliente,
+    LTRIM(RTRIM(w.Password)) AS Clave,
+    {nombreExpr} AS Nombre,
+    {correoExpr} AS Correo,
+    LTRIM(RTRIM(ISNULL(w.Dui, w.CodCliente))) AS Dui
+FROM dbo.WS_Cliente w{joinSql}
+WHERE w.Password IS NOT NULL AND LTRIM(RTRIM(w.Password)) <> ''{idFilterSql};";
+    }
+
     private async Task<Usuario?> TryFindNativeClientAsync(string identifier, CancellationToken cancellationToken)
     {
         var conn = db.Database.GetDbConnection();
@@ -310,21 +354,14 @@ FROM RawStaff;";
             await conn.OpenAsync(cancellationToken);
         }
 
+        if (!await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.WS_Cliente", null, cancellationToken))
+            return null;
+
+        var hasSv = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.TClientes", null, cancellationToken);
+        var hasGt = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.TClientesGT", null, cancellationToken);
+
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = @"
-IF OBJECT_ID('dbo.WS_Cliente', 'U') IS NOT NULL
-BEGIN
-    SELECT TOP 1
-        LTRIM(RTRIM(w.CodCliente)) AS CodCliente,
-        LTRIM(RTRIM(w.Password)) AS Clave,
-        LTRIM(RTRIM(ISNULL(c.nom_cliente, ISNULL(w.Billing_Name, w.CodCliente)))) AS Nombre,
-        LTRIM(RTRIM(ISNULL(w.Correo, c.correo))) AS Correo,
-        LTRIM(RTRIM(ISNULL(w.Dui, w.CodCliente))) AS Dui
-    FROM dbo.WS_Cliente w
-    LEFT JOIN dbo.clientes c ON LTRIM(RTRIM(c.cod_cliente)) = LTRIM(RTRIM(w.CodCliente))
-    WHERE w.Password IS NOT NULL AND LTRIM(RTRIM(w.Password)) <> ''
-      AND (LTRIM(RTRIM(w.CodCliente)) = @id OR LTRIM(RTRIM(w.Dui)) = @id);
-END";
+        cmd.CommandText = BuildNativeClientSelectSql(hasSv, hasGt, filterByIdentifier: true);
         var p = cmd.CreateParameter();
         p.ParameterName = "@id";
         p.Value = identifier.Trim();
@@ -343,7 +380,7 @@ END";
         return new Usuario
         {
             Id = DeterministicGuid($"client:{codCliente.ToUpperInvariant()}"),
-            Dui = codCliente, // Alinea con dbo.clientes.dui / cod_cliente para el alcance propio del Cliente
+            Dui = codCliente, // Alinea con TClientes/TClientesGT CodCliente para el alcance propio del Cliente
             Pin = clave,
             PinHash = null,
             Nombre = nombre,
@@ -365,19 +402,14 @@ END";
             await conn.OpenAsync(cancellationToken);
         }
 
+        if (!await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.WS_Cliente", null, cancellationToken))
+            return null;
+
+        var hasSv = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.TClientes", null, cancellationToken);
+        var hasGt = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.TClientesGT", null, cancellationToken);
+
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = @"
-IF OBJECT_ID('dbo.WS_Cliente', 'U') IS NOT NULL
-BEGIN
-    SELECT
-        LTRIM(RTRIM(w.CodCliente)) AS CodCliente,
-        LTRIM(RTRIM(w.Password)) AS Clave,
-        LTRIM(RTRIM(ISNULL(c.nom_cliente, ISNULL(w.Billing_Name, w.CodCliente)))) AS Nombre,
-        LTRIM(RTRIM(ISNULL(w.Correo, c.correo))) AS Correo
-    FROM dbo.WS_Cliente w
-    LEFT JOIN dbo.clientes c ON LTRIM(RTRIM(c.cod_cliente)) = LTRIM(RTRIM(w.CodCliente))
-    WHERE w.Password IS NOT NULL AND LTRIM(RTRIM(w.Password)) <> '';
-END";
+        cmd.CommandText = BuildNativeClientSelectSql(hasSv, hasGt, filterByIdentifier: false);
 
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
