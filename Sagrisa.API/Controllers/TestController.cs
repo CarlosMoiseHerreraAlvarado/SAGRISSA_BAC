@@ -4,7 +4,7 @@ using Sagrisa.Domain.Common;
 
 namespace Sagrisa.API.Controllers
 {
-    [AllowAnonymous]
+    [Authorize(Roles = "Admin,Director")]
     [Route("api/[controller]")]
     public class TestController(IConfiguration configuration) : SagrisaBaseController
     {
@@ -19,7 +19,7 @@ namespace Sagrisa.API.Controllers
                 Timestamp = DateTime.UtcNow,
                 Environment = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT") ?? "Production",
                 Version = "1.2.0",
-                Platform = ".NET 8 LTS - Clean Architecture",
+                Platform = ".NET 10 LTS - Clean Architecture",
                 DatabaseProvider = provider,
                 Integration = $"SAGRISA PWA + {provider}"
             };

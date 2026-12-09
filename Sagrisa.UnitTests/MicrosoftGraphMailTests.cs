@@ -144,4 +144,33 @@ public class MicrosoftGraphMailTests
         Assert.Equal("http://127.0.0.1:5099/auth/qa-tenant/oauth2/v2.0/token", handler.Calls[0].Url);
         Assert.Equal("http://127.0.0.1:5099/graph/v1.0/users/iabot%40sagrisa.com/sendMail", handler.Calls[1].Url);
     }
+
+    [Fact]
+    public void CorreosPendientesBackgroundService_GateAceptaMicrosoft365SinDuplicarSecretos()
+    {
+        var graphEmpty = new MicrosoftGraphSettings { Enabled = true };
+        var m365Enabled = new Microsoft365Options
+        {
+            Graph = new MicrosoftGraphOptions { Enabled = true, TenantId = "t", ClientId = "c", ClientSecret = "s" },
+            Outlook = new OutlookOptions { Enabled = true, SenderUserId = "iabot@sagrisa.com" }
+        };
+        var m365Disabled = new Microsoft365Options();
+
+        Assert.True(Sagrisa.API.Workers.CorreosPendientesBackgroundService.HasActiveEmailCredentials(graphEmpty, m365Enabled));
+        Assert.False(Sagrisa.API.Workers.CorreosPendientesBackgroundService.HasActiveEmailCredentials(graphEmpty, m365Disabled));
+    }
+
+    [Fact]
+    public void TestController_RequiereRolAdminODirector_SinAllowAnonymous()
+    {
+        var type = typeof(Sagrisa.API.Controllers.TestController);
+        var allowAnon = type.GetCustomAttributes(typeof(Microsoft.AspNetCore.Authorization.AllowAnonymousAttribute), true);
+        var authorize = type.GetCustomAttributes(typeof(Microsoft.AspNetCore.Authorization.AuthorizeAttribute), true)
+            .Cast<Microsoft.AspNetCore.Authorization.AuthorizeAttribute>()
+            .FirstOrDefault();
+
+        Assert.Empty(allowAnon);
+        Assert.NotNull(authorize);
+        Assert.Equal("Admin,Director", authorize!.Roles);
+    }
 }

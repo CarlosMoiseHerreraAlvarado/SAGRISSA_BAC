@@ -12,9 +12,14 @@ namespace Sagrisa.API.Workers;
 public sealed class CorreosPendientesBackgroundService(
     IServiceScopeFactory scopeFactory,
     IOptions<MicrosoftGraphSettings> options,
+    IOptions<Microsoft365Options> m365Options,
     ILogger<CorreosPendientesBackgroundService> logger) : BackgroundService
 {
     private readonly MicrosoftGraphSettings _settings = options.Value;
+    private readonly Microsoft365Options _m365 = m365Options.Value;
+
+    public static bool HasActiveEmailCredentials(MicrosoftGraphSettings graph, Microsoft365Options m365) =>
+        graph.HasCredentials || (m365.Graph.Enabled && m365.Outlook.Enabled);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -24,16 +29,19 @@ public sealed class CorreosPendientesBackgroundService(
             return;
         }
 
-        if (!_settings.HasCredentials)
+        if (!HasActiveEmailCredentials(_settings, _m365))
         {
-            logger.LogWarning("MicrosoftGraph:Enabled=true pero faltan credenciales (TenantId/ClientId/ClientSecret/SenderEmail). Worker en espera.");
+            logger.LogWarning("MicrosoftGraph:Enabled=true pero faltan credenciales (MicrosoftGraph o Microsoft365:Graph+Outlook). Worker en espera.");
             return;
         }
 
+        var activeSender = !string.IsNullOrWhiteSpace(_m365.Outlook.SenderUserId) && _m365.Graph.Enabled && _m365.Outlook.Enabled
+            ? _m365.Outlook.SenderUserId
+            : _settings.SenderEmail;
         var interval = TimeSpan.FromSeconds(Math.Max(10, _settings.PollIntervalSeconds));
         logger.LogInformation(
             "Worker de Microsoft Graph iniciado. Remitente={Sender} Paises={Countries} Intervalo={Seconds}s",
-            _settings.SenderEmail,
+            activeSender,
             string.Join(",", _settings.EnabledCountries ?? []),
             interval.TotalSeconds);
 
