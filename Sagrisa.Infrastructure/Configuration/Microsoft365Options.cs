@@ -81,7 +81,7 @@ public sealed class TeamsWorkflowOptions
                !IsLocalOrPrivateHost(host);
     }
 
-    // ponytail: DNS rebinding remains possible; pin validated addresses in ConnectCallback or enforce egress filtering.
+    // Nota de red: restringir egress a los hosts permitidos a nivel de firewall/App Service.
     private static bool IsLocalOrPrivateHost(string host)
     {
         if (IPAddress.TryParse(host, out var address))

@@ -67,7 +67,7 @@ public sealed class RoleAuthorizationTests
     [Fact]
     public void Aprobaciones_SoloLecturaParaSupervisorYSinAccesoParaDirector()
     {
-        // Criterio acordado con Carlos: Director no ve la cola; Supervisor solo lectura.
+        // Director no consulta la cola operativa; Supervisor solo lectura.
         Assert.False(CanAccess<ManagementController>("Approvals", "Director"));
         Assert.True(CanAccess<ManagementController>("Approvals", "Supervisor"));
         Assert.True(CanAccess<ManagementController>("Approvals", "Gerente"));

@@ -73,7 +73,7 @@ builder.Services.AddAuthorization(options =>
     options.AddPolicy("Ventas", policy => policy.RequireRole("Vendedor", "Supervisor", "Gerente", "Admin"));
 });
 
-// 4. Configuracion de CORS para PWA (Vercel, Localhost, etc.)
+// 4. Configuracion de CORS para PWA
 builder.Services.AddCors(options =>
 {
     options.AddDefaultPolicy(policy =>
@@ -88,7 +88,7 @@ builder.Services.AddCors(options =>
     });
 });
 
-// 5. Health check de SQL Server y Rate Limiting nativo (.NET 8).
+// 5. Health check de SQL Server y Rate Limiting nativo (.NET 10).
 var healthChecks = builder.Services.AddHealthChecks();
 if (!string.Equals(databaseProvider, "InMemory", StringComparison.OrdinalIgnoreCase))
     healthChecks.AddCheck<DatabaseHealthCheck>("database");
@@ -171,8 +171,16 @@ app.UseForwardedHeaders(new ForwardedHeadersOptions
     ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto
 });
 
-// 8. Middleware global de captura de excepciones
+// 8. Middleware global de captura de excepciones y encabezados de seguridad HTTP
 app.UseMiddleware<ExceptionMiddleware>();
+app.Use(async (context, next) =>
+{
+    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    context.Response.Headers["X-Frame-Options"] = "DENY";
+    context.Response.Headers["Referrer-Policy"] = "no-referrer";
+    context.Response.Headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
+    await next();
+});
 
 // 9. Documentacion OpenAPI / Swagger solo en Development o cuando Swagger:Enabled=true
 if (app.Environment.IsDevelopment() || builder.Configuration.GetValue<bool>("Swagger:Enabled"))
@@ -191,10 +199,10 @@ app.UseAuthentication();
 app.UseRateLimiter();
 app.UseAuthorization();
 
-// 12. Health Check Endpoint
+// 11. Health Check Endpoint
 app.MapHealthChecks("/health");
 
-// 13. Mapeo de Controladores
+// 12. Mapeo de Controladores
 app.MapControllers();
 
 app.Run();

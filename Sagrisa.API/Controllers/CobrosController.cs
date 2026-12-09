@@ -137,6 +137,8 @@ public sealed class CobrosController(
                 var fac = await ResolveFacturaItem(item, cancellationToken);
                 if (fac is null)
                     return BadRequest(new { success = false, message = $"La factura '{item.NumFactura ?? item.FacturaId?.ToString()}' no existe." });
+                if (!await CanAccessCustomer(fac.CodCliente, cancellationToken))
+                    return Forbid();
                 if (item.MontoAbono <= 0 || item.MontoAbono > fac.Saldo)
                     return BadRequest(new { success = false, message = $"El abono de la factura '{fac.NumFactura}' debe ser mayor que cero y no superar su saldo (${fac.Saldo:0.00})." });
                 invoiceEntries.Add((fac, decimal.Round(item.MontoAbono, 2, MidpointRounding.AwayFromZero)));
@@ -147,6 +149,8 @@ public sealed class CobrosController(
             var factura = await ResolveFactura(request, cancellationToken);
             if (factura is null)
                 return BadRequest(new { success = false, message = "La factura indicada no existe." });
+            if (!await CanAccessCustomer(factura.CodCliente, cancellationToken))
+                return Forbid();
             var singleAmount = decimal.Round(request.Monto ?? request.Amount ?? 0m, 2, MidpointRounding.AwayFromZero);
             if (singleAmount <= 0 || singleAmount > factura.Saldo)
                 return BadRequest(new { success = false, message = "El monto debe ser mayor que cero y no superar el saldo de la factura." });
@@ -170,6 +174,9 @@ public sealed class CobrosController(
             var duplicate = await cobroRepository.BuscarDuplicadoAsync(request.Id, invoiceEntries[0].Factura.Id, singleRef, cancellationToken);
             if (duplicate is not null)
             {
+                if (!string.Equals(duplicate.CodCliente, targetCustomerCode, StringComparison.OrdinalIgnoreCase))
+                    return Conflict(new { success = false, message = "El identificador o referencia de cobro ya fue utilizado por otro registro." });
+
                 var dupCorr = ExtractCorrelativo(duplicate.Referencia) ?? duplicate.Referencia ?? string.Empty;
                 return Ok(new
                 {
@@ -184,6 +191,9 @@ public sealed class CobrosController(
             var duplicateById = await cobroRepository.ObtenerPorIdAsync(request.Id.Value, cancellationToken);
             if (duplicateById is not null)
             {
+                if (!string.Equals(duplicateById.CodCliente, targetCustomerCode, StringComparison.OrdinalIgnoreCase))
+                    return Conflict(new { success = false, message = "El identificador de cobro ya fue utilizado por otro registro." });
+
                 var dupCorr = ExtractCorrelativo(duplicateById.Referencia) ?? duplicateById.Referencia ?? string.Empty;
                 return Ok(new
                 {
@@ -235,6 +245,8 @@ public sealed class CobrosController(
         // 7. Guardar archivo físico de evidencia si aplica (fuera de varchar(500), solo ruta limpia)
         var idempotencyId = request.Id.GetValueOrDefault(Guid.NewGuid());
         string? savedEvidencePath = FirstNonEmpty(request.ComprobanteUrl);
+        if (savedEvidencePath is not null && !IsSafeEvidenceReference(savedEvidencePath))
+            return BadRequest(new { success = false, message = "La referencia del comprobante no tiene un formato válido." });
         if (receiptImageBytes is not null && receiptExtension is not null)
         {
             savedEvidencePath = await SaveEvidenceFileAsync(idempotencyId, paymentInputs[0].Identificador, receiptImageBytes, receiptExtension, cancellationToken);
@@ -259,7 +271,7 @@ public sealed class CobrosController(
             }
         }
 
-        // 8. Construir líneas para CalenReportFacturas y dbo.cobros con GUID determinístico por índice
+        // 8. Construir líneas para CalenReportFacturas con GUID determinístico por índice
         var cliente = await clienteRepository.ObtenerPorCodigoAsync(targetCustomerCode, cancellationToken);
         var nombreCliente = FirstNonEmpty(cliente?.NomCliente, request.CustomerName, targetCustomerCode)!;
         var sellerCode = DivisionScopeHelper.IsSeller(CurrentUserRole)
@@ -629,6 +641,19 @@ public sealed class CobrosController(
 
     private static string? FirstNonEmpty(params string?[] values) =>
         values.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x))?.Trim();
+
+    private static bool IsSafeEvidenceReference(string value)
+    {
+        var trimmed = value.Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 500) return false;
+        if (trimmed.Contains("..", StringComparison.Ordinal) || trimmed.StartsWith("\\\\", StringComparison.Ordinal))
+            return false;
+        if (trimmed.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return true;
+    }
 
     private static (PaymentMethod Method, string Label)? ParsePaymentMethodWithLabel(string? value)
     {

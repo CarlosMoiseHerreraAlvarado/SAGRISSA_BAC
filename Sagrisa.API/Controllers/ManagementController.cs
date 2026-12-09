@@ -570,7 +570,7 @@ public sealed class ManagementController(
                            !string.IsNullOrWhiteSpace(x.VendedorCodigo) &&
                            string.Equals(x.VendedorCodigo.Trim(), CurrentUserCodVendedor.Trim(), StringComparison.OrdinalIgnoreCase);
                 }
-                if (isSupervisor)
+                if (isSupervisor || DivisionScopeHelper.IsDivisionManager(CurrentUserRole))
                 {
                     if (!string.IsNullOrWhiteSpace(x.VendedorCodigo))
                         return usersBySeller.ContainsKey(x.VendedorCodigo.Trim());
@@ -704,29 +704,38 @@ public sealed class ManagementController(
 
         var isVendedor = string.Equals(CurrentUserRole, "Vendedor", StringComparison.OrdinalIgnoreCase);
         string? effectiveSellerCode;
+        IReadOnlyCollection<string>? sellerFilter;
         if (isVendedor)
         {
             effectiveSellerCode = CurrentUserCodVendedor?.Trim();
             if (string.IsNullOrWhiteSpace(effectiveSellerCode))
                 return Forbid();
+            sellerFilter = [effectiveSellerCode];
+        }
+        else if (DivisionScopeHelper.IsGlobalPrivileged(CurrentUserRole))
+        {
+            effectiveSellerCode = !string.IsNullOrWhiteSpace(vendedor) ? vendedor.Trim() : CurrentUserCodVendedor?.Trim();
+            sellerFilter = !string.IsNullOrWhiteSpace(effectiveSellerCode) ? [effectiveSellerCode] : null;
         }
         else
         {
             effectiveSellerCode = !string.IsNullOrWhiteSpace(vendedor) ? vendedor.Trim() : CurrentUserCodVendedor?.Trim();
-            if (!string.IsNullOrWhiteSpace(effectiveSellerCode) && !DivisionScopeHelper.IsGlobalPrivileged(CurrentUserRole))
+            var allowed = (await GetScopedUsers(cancellationToken, DivisionScopeHelper.IsDivisionManager(CurrentUserRole) ? CurrentUserDivision : null))
+                .Where(u => !string.IsNullOrWhiteSpace(u.CodVendedor))
+                .Select(u => u.CodVendedor!.Trim())
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            if (!string.IsNullOrWhiteSpace(effectiveSellerCode))
             {
-                var allowed = (await GetScopedUsers(cancellationToken, DivisionScopeHelper.IsDivisionManager(CurrentUserRole) ? CurrentUserDivision : null))
-                    .Where(u => !string.IsNullOrWhiteSpace(u.CodVendedor))
-                    .Select(u => u.CodVendedor!.Trim())
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
                 if (!allowed.Contains(effectiveSellerCode))
                     return Forbid();
+                sellerFilter = [effectiveSellerCode];
+            }
+            else
+            {
+                sellerFilter = allowed.Count > 0 ? allowed.ToList() : ["__NONE__"];
             }
         }
-
-        IReadOnlyCollection<string>? sellerFilter = !string.IsNullOrWhiteSpace(effectiveSellerCode)
-            ? [effectiveSellerCode]
-            : null;
 
         var rendimiento = (await metaRepository.ObtenerRendimientoRealAsync(targetYear, monthStart, monthEnd, sellerFilter, cancellationToken))
             ?? RendimientoRealResultado.Empty;
@@ -1054,19 +1063,32 @@ public sealed class ManagementController(
         {
             case "orders":
                 csv.AppendLine("numero,cliente,vendedor,fecha,total,estado");
-                foreach (var x in await GetScopedOrders(cancellationToken)) csv.AppendLine($"{x.NumPedido},{x.CodCliente},{x.CodVendedor},{x.FechaPedido:yyyy-MM-dd},{x.TotalPedido.ToString(CultureInfo.InvariantCulture)},{x.Estatus}");
+                foreach (var x in await GetScopedOrders(cancellationToken))
+                    csv.AppendLine($"{CsvCell(x.NumPedido)},{CsvCell(x.CodCliente)},{CsvCell(x.CodVendedor)},{x.FechaPedido:yyyy-MM-dd},{x.TotalPedido.ToString(CultureInfo.InvariantCulture)},{CsvCell(x.Estatus)}");
                 break;
             case "invoices":
                 csv.AppendLine("numero,cliente,emision,total,saldo,estado");
-                foreach (var x in (await facturaRepository.ObtenerTodosAsync(cancellationToken) ?? []).Where(x => allowedCustomers is null || allowedCustomers.Contains(x.CodCliente))) csv.AppendLine($"{x.NumFactura},{x.CodCliente},{x.FechaEmision:yyyy-MM-dd},{x.TotalFactura.ToString(CultureInfo.InvariantCulture)},{x.Saldo.ToString(CultureInfo.InvariantCulture)},{x.Status}");
+                foreach (var x in (await facturaRepository.ObtenerTodosAsync(cancellationToken) ?? []).Where(x => allowedCustomers is null || allowedCustomers.Contains(x.CodCliente)))
+                    csv.AppendLine($"{CsvCell(x.NumFactura)},{CsvCell(x.CodCliente)},{x.FechaEmision:yyyy-MM-dd},{x.TotalFactura.ToString(CultureInfo.InvariantCulture)},{x.Saldo.ToString(CultureInfo.InvariantCulture)},{CsvCell(x.Status.ToString())}");
                 break;
             case "payments":
                 csv.AppendLine("factura,cliente,monto,metodo,estado,fecha");
-                foreach (var x in (await cobroRepository.ObtenerTodosAsync(cancellationToken) ?? []).Where(x => allowedCustomers is null || allowedCustomers.Contains(x.CodCliente))) csv.AppendLine($"{x.NumFactura},{x.CodCliente},{x.Monto.ToString(CultureInfo.InvariantCulture)},{x.MetodoPago},{x.Status},{x.CreatedAt:yyyy-MM-dd}");
+                foreach (var x in (await cobroRepository.ObtenerTodosAsync(cancellationToken) ?? []).Where(x => allowedCustomers is null || allowedCustomers.Contains(x.CodCliente)))
+                    csv.AppendLine($"{CsvCell(x.NumFactura)},{CsvCell(x.CodCliente)},{x.Monto.ToString(CultureInfo.InvariantCulture)},{CsvCell(x.MetodoPago.ToString())},{CsvCell(x.Status.ToString())},{x.CreatedAt:yyyy-MM-dd}");
                 break;
             default: return NotFound(new { success = false, message = "Reporte no encontrado." });
         }
         return File(Encoding.UTF8.GetBytes(csv.ToString()), "text/csv", $"SAGRISA_{id}.csv");
+    }
+
+    private static string CsvCell(string? value)
+    {
+        var text = (value ?? string.Empty).Replace("\r", " ").Replace("\n", " ");
+        if (text.Length > 0 && text[0] is '=' or '+' or '-' or '@' or '\t')
+            text = "'" + text;
+        if (text.Contains(',') || text.Contains('"'))
+            return $"\"{text.Replace("\"", "\"\"")}\"";
+        return text;
     }
 
     private static bool MatchAreaOrDivision(string? userDivision, string? requestedArea) =>

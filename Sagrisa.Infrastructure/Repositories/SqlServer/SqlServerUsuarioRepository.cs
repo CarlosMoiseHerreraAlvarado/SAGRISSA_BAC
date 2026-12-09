@@ -10,8 +10,7 @@ using Sagrisa.Infrastructure.Persistence;
 namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
 /// <summary>
-/// Reads real SAGRISA staff and customers directly in real-time from native SQL Server ERP/Movil tables
-/// (dbo.UsuariosMovil, dbo.UsuariosMovil_Nueva, dbo.WS_Cliente) with zero hardcoded/mock credentials.
+/// Repositorio SQL Server de usuarios y clientes sobre dbo.UsuariosMovil, dbo.UsuariosMovil_Nueva y dbo.WS_Cliente.
 /// </summary>
 public sealed class SqlServerUsuarioRepository(SagrisaDbContext db) : IUsuarioRepository
 {

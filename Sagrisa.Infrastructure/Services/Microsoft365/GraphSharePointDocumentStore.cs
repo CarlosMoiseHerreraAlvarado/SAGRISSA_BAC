@@ -58,7 +58,7 @@ public sealed class GraphSharePointDocumentStore(
         // This operation is a simple upload; larger uploads need an approved resumable-upload policy.
         uploadRequest.URI = new Uri($"{uploadRequest.URI}?@microsoft.graph.conflictBehavior=fail");
         uploadRequest.AddRequestOptions([
-            // ponytail: Disable retries only for this upload; leave the shared Graph pipeline unchanged.
+            // Deshabilitar reintentos solo para esta carga; conservar el pipeline compartido de Graph.
             new RetryHandlerOption { ShouldRetry = static (_, _, _) => false },
             new RedirectHandlerOption { ShouldRedirect = static _ => false }
         ]);

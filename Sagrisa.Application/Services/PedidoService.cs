@@ -67,11 +67,23 @@ public class PedidoService : IPedidoService
         if (request.Longitud.HasValue && (request.Longitud.Value < -180m || request.Longitud.Value > 180m))
             return ApiResponse<PedidoDetalladoResponseDto>.Fail("La longitud GPS debe estar entre -180 y 180.");
 
+        var authenticatedSeller = FirstNonEmpty(codVendedorAuth);
+
         if (request.Id.HasValue)
         {
             var existing = await _pedidoRepository.ObtenerPorIdAsync(request.Id.Value, cancellationToken);
             if (existing is not null)
             {
+                var isAdmin = string.Equals(rolAuth, "Admin", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(rolAuth, "Director", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(authenticatedSeller, "admin", StringComparison.OrdinalIgnoreCase);
+
+                if (!isAdmin &&
+                    (authenticatedSeller is null || !string.Equals(existing.CodVendedor, authenticatedSeller, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return ApiResponse<PedidoDetalladoResponseDto>.Fail("No tienes permiso para acceder al pedido indicado.");
+                }
+
                 var existingClient = await _clienteRepository.ObtenerPorCodigoAsync(existing.CodCliente, cancellationToken);
                 return ApiResponse<PedidoDetalladoResponseDto>.Ok(MapToDetalladoResponseDto(existing, existingClient?.NomCliente), "El pedido ya estaba registrado.");
             }
@@ -82,7 +94,6 @@ public class PedidoService : IPedidoService
         if (cliente.EstaInactivo) return ApiResponse<PedidoDetalladoResponseDto>.Fail($"El cliente '{request.CodCliente}' está inactivo.");
         if (cliente.EstaBloqueado) return ApiResponse<PedidoDetalladoResponseDto>.Fail($"El cliente '{request.CodCliente}' se encuentra bloqueado (HOLD) para pedidos.");
 
-        var authenticatedSeller = FirstNonEmpty(codVendedorAuth);
         var clientSeller = FirstNonEmpty(cliente.Vendedor);
         if (string.Equals(rolAuth, "Vendedor", StringComparison.OrdinalIgnoreCase))
         {

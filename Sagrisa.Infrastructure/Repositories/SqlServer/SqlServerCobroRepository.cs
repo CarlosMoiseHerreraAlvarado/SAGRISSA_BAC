@@ -160,7 +160,7 @@ public sealed class SqlServerCobroRepository(
             if (await ObjectExistsAsync(conn, "dbo.CalenReportCobros", cancellationToken))
             {
                 var matches = await LoadNativeCobrosAsync(conn, null, null, corr, null, cancellationToken);
-                var match = matches.FirstOrDefault(x => x.FacturaId == facturaId || string.Equals(x.Referencia, referencia.Trim(), StringComparison.OrdinalIgnoreCase));
+                var match = matches.FirstOrDefault(x => x.FacturaId == facturaId && string.Equals(x.Referencia, referencia.Trim(), StringComparison.OrdinalIgnoreCase));
                 if (match is not null) return match;
             }
         }

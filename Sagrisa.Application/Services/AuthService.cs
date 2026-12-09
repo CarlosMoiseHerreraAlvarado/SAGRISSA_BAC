@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using Sagrisa.Application.DTOs.Auth;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Application.Interfaces.Security;
@@ -39,7 +41,6 @@ namespace Sagrisa.Application.Services
                 return ApiResponse<LoginResponse>.Fail("DUI o PIN incorrectos.");
             }
 
-            // Verificacion segura de PIN (soporta hash BCrypt y migracion fluida de mock/legacy)
             bool pinValido = false;
             if (!string.IsNullOrEmpty(usuario.PinHash))
             {
@@ -47,10 +48,9 @@ namespace Sagrisa.Application.Services
             }
             else if (!string.IsNullOrEmpty(usuario.Pin))
             {
-                var legacyPin = usuario.Pin.Trim();
-                pinValido = string.Equals(legacyPin, cleanPin, StringComparison.Ordinal);
+                var storedPin = usuario.Pin.Trim();
+                pinValido = FixedTimePinEquals(storedPin, cleanPin);
 
-                // Migracion automatica al primer login a hash BCrypt
                 if (pinValido)
                 {
                     usuario.PinHash = _passwordHasher.HashPassword(cleanPin);
@@ -158,7 +158,7 @@ namespace Sagrisa.Application.Services
             }
             else if (!string.IsNullOrEmpty(usuario.Pin))
             {
-                pinActualValido = string.Equals(usuario.Pin.Trim(), request.PinActual.Trim(), StringComparison.Ordinal);
+                pinActualValido = FixedTimePinEquals(usuario.Pin.Trim(), request.PinActual.Trim());
             }
 
             if (!pinActualValido)
@@ -167,9 +167,20 @@ namespace Sagrisa.Application.Services
             }
 
             var nuevoHash = _passwordHasher.HashPassword(request.NuevoPin.Trim());
-            await _usuarioRepository.ActualizarPinAsync(usuario.Id, nuevoHash, cancellationToken);
+            var updated = await _usuarioRepository.ActualizarPinAsync(usuario.Id, nuevoHash, cancellationToken);
+            if (!updated)
+            {
+                return ApiResponse.Fail("El cambio de PIN es administrado directamente por SAGRISA.");
+            }
 
             return ApiResponse.Ok("PIN actualizado exitosamente.");
+        }
+
+        private static bool FixedTimePinEquals(string expected, string provided)
+        {
+            var a = Encoding.UTF8.GetBytes(expected);
+            var b = Encoding.UTF8.GetBytes(provided);
+            return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
         }
     }
 }

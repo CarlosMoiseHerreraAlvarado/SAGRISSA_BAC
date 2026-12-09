@@ -8,11 +8,13 @@ namespace Sagrisa.API.Middlewares
     {
         private readonly RequestDelegate _next;
         private readonly ILogger<ExceptionMiddleware> _logger;
+        private readonly IHostEnvironment _environment;
 
-        public ExceptionMiddleware(RequestDelegate next, ILogger<ExceptionMiddleware> logger)
+        public ExceptionMiddleware(RequestDelegate next, ILogger<ExceptionMiddleware> logger, IHostEnvironment environment)
         {
             _next = next;
             _logger = logger;
+            _environment = environment;
         }
 
         public async Task InvokeAsync(HttpContext context)
@@ -23,14 +25,14 @@ namespace Sagrisa.API.Middlewares
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Excepción no controlada en la petición {Method} {Path}: {Message}",
-                    context.Request.Method, context.Request.Path, ex.Message);
+                _logger.LogError(ex, "Excepción no controlada en {Method} (TraceId={TraceId})",
+                    context.Request.Method, context.TraceIdentifier);
 
-                await HandleExceptionAsync(context, ex);
+                await HandleExceptionAsync(context, ex, _environment.IsDevelopment());
             }
         }
 
-        private static async Task HandleExceptionAsync(HttpContext context, Exception ex)
+        private static async Task HandleExceptionAsync(HttpContext context, Exception ex, bool isDevelopment)
         {
             context.Response.ContentType = "application/json";
 
@@ -44,7 +46,11 @@ namespace Sagrisa.API.Middlewares
 
             context.Response.StatusCode = (int)statusCode;
 
-            var response = ApiResponse.Fail(mensaje, [ex.Message]);
+            List<string> errors = isDevelopment || statusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound
+                ? [ex.Message]
+                : [$"TraceId: {context.TraceIdentifier}"];
+
+            var response = ApiResponse.Fail(mensaje, errors);
 
             var json = JsonSerializer.Serialize(response, new JsonSerializerOptions
             {
