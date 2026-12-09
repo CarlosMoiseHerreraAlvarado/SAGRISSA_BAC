@@ -1,0 +1,41 @@
+name: Deploy SAGRISA API to Azure App Service (.NET 10)
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "Nombre del Azure App Service destino"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore dependencies
+        run: dotnet restore Sagrisa.sln
+
+      - name: Run unit tests
+        run: dotnet test Sagrisa.sln --configuration Release --no-restore --verbosity minimal
+
+      - name: Publish Sagrisa.API (Release)
+        run: dotnet publish Sagrisa.API/Sagrisa.API.csproj --configuration Release --no-restore --output ./publish
+
+      - name: Deploy to Azure Web App
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ inputs.app_name }}
+          publish-profile: ${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE }}
+          package: ./publish
