@@ -530,4 +530,132 @@ public sealed class ManagementControllerTests
         Assert.Contains("FAC-AGR-1", csv);
         Assert.DoesNotContain("FAC-VET-2", csv);
     }
+
+    [Theory]
+    [InlineData("Director")]
+    [InlineData("Gerente")]
+    [InlineData("Supervisor")]
+    [InlineData("Admin")]
+    public async Task Goals_PeriodoVacioSinMetasNiVentasReales_RetornaListaVaciaSinFallbackDe780Mil(string role)
+    {
+        var metasRepo = new Mock<IMetaRepository>();
+        metasRepo.Setup(x => x.ObtenerAsync(It.IsAny<DateTime>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+        metasRepo.Setup(x => x.ObtenerRendimientoRealAsync(
+                It.IsAny<int>(),
+                It.IsAny<int>(),
+                It.IsAny<int>(),
+                It.IsAny<IReadOnlyCollection<string>?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(RendimientoRealResultado.Empty);
+
+        var pedidosRepo = new Mock<IPedidoRepository>();
+        var usuariosRepo = new Mock<IUsuarioRepository>();
+        usuariosRepo.Setup(x => x.ObtenerTodosAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        var cobrosRepo = new Mock<ICobroRepository>();
+
+        var controller = new ManagementController(
+            pedidosRepo.Object,
+            usuariosRepo.Object,
+            Mock.Of<IClienteRepository>(),
+            Mock.Of<IFacturaRepository>(),
+            cobrosRepo.Object,
+            Mock.Of<IAprobacionRepository>(),
+            Mock.Of<IAuditEventRepository>(),
+            metasRepo.Object);
+
+        var claims = new List<Claim>
+        {
+            new("dui", "70000001-1"),
+            new(ClaimTypes.Role, role)
+        };
+        if (role is "Gerente" or "Supervisor")
+        {
+            claims.Add(new Claim("division", "Agrícola"));
+        }
+
+        controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = new DefaultHttpContext
+            {
+                User = new ClaimsPrincipal(new ClaimsIdentity(claims, "test"))
+            }
+        };
+
+        var result = await controller.Goals(periodo: "mensual", cancellationToken: CancellationToken.None);
+        var okResult = Assert.IsType<OkObjectResult>(result);
+
+        var json = JsonSerializer.Serialize(okResult.Value);
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+
+        Assert.True(root.GetProperty("success").GetBoolean());
+        Assert.Equal(0, root.GetProperty("data").GetArrayLength());
+
+        pedidosRepo.Verify(x => x.ObtenerTodosAsync(It.IsAny<CancellationToken>()), Times.Never);
+        cobrosRepo.Verify(x => x.ObtenerTodosAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Goals_GerenteConEquipoVacioOVendedorInexistente_PasaCentinelaNoneYNoNull()
+    {
+        var capturedFilters = new List<IReadOnlyCollection<string>?>();
+        var metasRepo = new Mock<IMetaRepository>();
+        metasRepo.Setup(x => x.ObtenerAsync(It.IsAny<DateTime>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+        metasRepo.Setup(x => x.ObtenerRendimientoRealAsync(
+                It.IsAny<int>(),
+                It.IsAny<int>(),
+                It.IsAny<int>(),
+                It.IsAny<IReadOnlyCollection<string>?>(),
+                It.IsAny<CancellationToken>()))
+            .Callback<int, int, int, IReadOnlyCollection<string>?, CancellationToken>((_, _, _, filter, _) => capturedFilters.Add(filter))
+            .ReturnsAsync(RendimientoRealResultado.Empty);
+
+        var usuariosRepo = new Mock<IUsuarioRepository>();
+        usuariosRepo.Setup(x => x.ObtenerTodosAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([
+                new Usuario { Dui = "90000020-2", CodVendedor = "VEND-VET", Division = "Veterinaria", Nombre = "Vendedor Vet" }
+            ]);
+
+        var controller = new ManagementController(
+            Mock.Of<IPedidoRepository>(),
+            usuariosRepo.Object,
+            Mock.Of<IClienteRepository>(),
+            Mock.Of<IFacturaRepository>(),
+            Mock.Of<ICobroRepository>(),
+            Mock.Of<IAprobacionRepository>(),
+            Mock.Of<IAuditEventRepository>(),
+            metasRepo.Object);
+
+        controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = new DefaultHttpContext
+            {
+                User = new ClaimsPrincipal(new ClaimsIdentity(
+                [
+                    new Claim("dui", "80000001-1"),
+                    new Claim("division", "Agrícola"),
+                    new Claim(ClaimTypes.Role, "Gerente")
+                ], "test"))
+            }
+        };
+
+        // Caso 1: Gerente sin vendedores en su división (usersBySeller vacío)
+        await controller.Goals(periodo: "mensual", cancellationToken: CancellationToken.None);
+
+        // Caso 2: Gerente con vendedores en su división pero consulta ?vendedor=INEXISTENTE
+        usuariosRepo.Setup(x => x.ObtenerTodosAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([
+                new Usuario { Dui = "90000010-1", CodVendedor = "VEND-AGR", Division = "Agrícola", Nombre = "Vendedor Agr" }
+            ]);
+        await controller.Goals(vendedor: "INEXISTENTE", periodo: "mensual", cancellationToken: CancellationToken.None);
+
+        Assert.Equal(2, capturedFilters.Count);
+        foreach (var filter in capturedFilters)
+        {
+            Assert.NotNull(filter);
+            Assert.Equal(["__NONE__"], filter!);
+        }
+    }
 }

@@ -474,9 +474,29 @@ public sealed class ManagementController(
             .Where(x => !string.IsNullOrWhiteSpace(x.CodVendedor))
             .ToDictionary(x => x.CodVendedor!, StringComparer.OrdinalIgnoreCase);
 
-        IReadOnlyCollection<string>? realSellerFilter = isVendedor
-            ? (!string.IsNullOrWhiteSpace(CurrentUserCodVendedor) ? [CurrentUserCodVendedor.Trim()] : ["__NONE__"])
-            : (usersBySeller.Count > 0 ? usersBySeller.Keys.ToList() : null);
+        IReadOnlyCollection<string>? realSellerFilter;
+        if (isVendedor)
+        {
+            realSellerFilter = !string.IsNullOrWhiteSpace(CurrentUserCodVendedor)
+                ? [CurrentUserCodVendedor.Trim()]
+                : ["__NONE__"];
+        }
+        else if (!string.IsNullOrWhiteSpace(vendedor))
+        {
+            realSellerFilter = usersBySeller.Count > 0
+                ? usersBySeller.Keys.ToList()
+                : (IsGlobalPrivileged() ? [vendedor.Trim()] : ["__NONE__"]);
+        }
+        else if (!IsGlobalPrivileged() || !string.IsNullOrWhiteSpace(effectiveArea))
+        {
+            realSellerFilter = usersBySeller.Count > 0
+                ? usersBySeller.Keys.ToList()
+                : ["__NONE__"];
+        }
+        else
+        {
+            realSellerFilter = null;
+        }
 
         var rendimientoReal = (await metaRepository.ObtenerRendimientoRealAsync(
             periodStart.Year,
@@ -560,19 +580,21 @@ public sealed class ManagementController(
             })
             .ToList();
 
-        var scopedOrders = (await GetScopedOrders(cancellationToken, effectiveArea))
-            .Where(IsSaleOrder)
-            .Where(x => x.FechaPedido >= periodStart && x.FechaPedido <= periodEnd)
-            .ToList();
-
-        var allPayments = (await cobroRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
-        var appliedPayments = allPayments
-            .Where(x => x.Status == PaymentStatus.Applied && x.CreatedAt >= periodStart && x.CreatedAt <= periodEnd)
-            .ToList();
-
         List<object> data;
         if (metas.Count > 0)
         {
+            var scopedOrders = (await GetScopedOrders(cancellationToken, effectiveArea))
+                .Where(IsSaleOrder)
+                .Where(x => x.FechaPedido >= periodStart && x.FechaPedido <= periodEnd)
+                .ToList();
+
+            var allPayments = (await cobroRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
+            var appliedPayments = allPayments
+                .Where(x => x.Status == PaymentStatus.Applied && x.CreatedAt >= periodStart && x.CreatedAt <= periodEnd)
+                .ToList();
+
+            var unit = normalizedPais == "GT" ? "GTQ" : "USD";
+
             data = metas.Select(meta =>
             {
                 var sellerCodes = string.IsNullOrWhiteSpace(meta.VendedorCodigo)
@@ -604,66 +626,15 @@ public sealed class ManagementController(
                     percentage = target == 0 ? 0 : Math.Round(sales / target * 100, 2),
                     current = sales,
                     target,
-                    unit = "USD",
+                    unit,
                     owner = meta.VendedorCodigo ?? $"División {code}",
                     status = target == 0 || sales < target * 0.7m ? "needs_attention" : "on_track"
                 };
             }).ToList();
         }
-        else if (isVendedor)
-        {
-            // Vendedor sin metas individuales en BD no debe recibir el fallback global de 5 divisiones ($780k)
-            data = [];
-        }
         else
         {
-            var supervisorAreaFilter = !string.IsNullOrWhiteSpace(effectiveArea)
-                ? effectiveArea
-                : (isSupervisor ? CurrentUserDivision : null);
-
-            var divisionDefinitions = new (string Code, string Name, decimal Proj)[]
-            {
-                ("AGR", "Agrícola", 200000m),
-                ("VET", "Veterinaria", 250000m),
-                ("IND", "Industrial", 150000m),
-                ("PRO", "Proyectos", 100000m),
-                ("TAL", "Talleres", 80000m)
-            };
-
-            data = divisionDefinitions
-                .Where(d => string.IsNullOrWhiteSpace(supervisorAreaFilter) || MatchAreaOrDivision(d.Name, supervisorAreaFilter) || MatchAreaOrDivision(d.Code, supervisorAreaFilter))
-                .Select(d =>
-                {
-                    var divSellerCodes = usersBySeller
-                        .Where(u => MatchAreaOrDivision(u.Value.Division, d.Code) || MatchAreaOrDivision(u.Value.Division, d.Name))
-                        .Select(u => u.Key)
-                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-                    var divOrders = scopedOrders.Where(x => divSellerCodes.Contains(x.CodVendedor)).ToList();
-                    var sales = divOrders.Sum(x => x.TotalPedido);
-                    var customerCodes = divOrders.Select(x => x.CodCliente).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    var collections = appliedPayments.Where(x => customerCodes.Contains(x.CodCliente)).Sum(x => x.Monto);
-                    var target = d.Proj;
-
-                    return (object)new
-                    {
-                        id = $"div-{d.Code.ToLowerInvariant()}",
-                        title = $"{d.Name} ({periodType})",
-                        code = d.Code,
-                        name = d.Name,
-                        projection = target,
-                        sales,
-                        pendingToSell = Math.Max(0, target - sales),
-                        collections,
-                        pendingToCollect = Math.Max(0, target - collections),
-                        percentage = target == 0 ? 0 : Math.Round(sales / target * 100, 2),
-                        current = sales,
-                        target,
-                        unit = "USD",
-                        owner = $"División {d.Name}",
-                        status = target == 0 || sales < target * 0.7m ? "needs_attention" : "on_track"
-                    };
-                }).ToList();
+            data = [];
         }
 
         return Ok(new { success = true, message = "Metas obtenidas.", data });
@@ -759,9 +730,13 @@ public sealed class ManagementController(
 
         var rendimiento = (await metaRepository.ObtenerRendimientoRealAsync(targetYear, monthStart, monthEnd, sellerFilter, cancellationToken))
             ?? RendimientoRealResultado.Empty;
+        var isGtFallback = (effectiveSellerCode ?? string.Empty).StartsWith("GT", StringComparison.OrdinalIgnoreCase)
+            || (!(effectiveSellerCode ?? string.Empty).StartsWith("SV", StringComparison.OrdinalIgnoreCase)
+                && (string.Equals(CurrentUserPais, "GT", StringComparison.OrdinalIgnoreCase)
+                    || (CurrentUserPais ?? string.Empty).Contains("GUATEMALA", StringComparison.OrdinalIgnoreCase)));
         var currency = rendimiento.VentasPorDivisionMes.Select(x => x.Moneda).FirstOrDefault()
             ?? rendimiento.CobrosPorMes.Select(x => x.Moneda).FirstOrDefault()
-            ?? ((effectiveSellerCode ?? string.Empty).StartsWith("GT", StringComparison.OrdinalIgnoreCase) ? "GTQ" : "USD");
+            ?? (isGtFallback ? "GTQ" : "USD");
 
         var totalSales = rendimiento.VentasPorDivisionMes.Sum(x => x.Ventas);
         var totalBudget = rendimiento.VentasPorDivisionMes.Sum(x => x.Presupuesto);
