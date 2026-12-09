@@ -93,86 +93,174 @@ public sealed class ManagementController(
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        // Cobros Regionales por País (dbo.SAGListadoCobros_SV / dbo.SAGListadoCobros_GT)
+        var scopedSellerCodes = allScopedUsers
+            .Where(u => !string.IsNullOrWhiteSpace(u.CodVendedor))
+            .Select(u => u.CodVendedor!.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var nowUtc = DateTime.UtcNow;
+        var rendimientoAnual = (await metaRepository.ObtenerRendimientoRealAsync(
+            nowUtc.Year,
+            1,
+            12,
+            IsGlobalPrivileged() && string.IsNullOrWhiteSpace(effectiveArea) ? null : (scopedSellerCodes.Count > 0 ? scopedSellerCodes : ["__NONE__"]),
+            cancellationToken)) ?? RendimientoRealResultado.Empty;
+
+        var scopedRealVentas = rendimientoAnual.VentasPorDivisionMes
+            .Where(v => string.IsNullOrWhiteSpace(effectiveArea) ||
+                        MatchAreaOrDivision(v.DivisionCodigo, effectiveArea) ||
+                        MatchAreaOrDivision(GetDivisionDisplayName(v.DivisionCodigo), effectiveArea))
+            .ToList();
+
         static bool IsGtPayment(Sagrisa.Domain.Entities.Cobro p) =>
             string.Equals(p.Pais, "GT", StringComparison.OrdinalIgnoreCase) ||
             (string.IsNullOrWhiteSpace(p.Pais) && p.CodCliente.StartsWith("GT", StringComparison.OrdinalIgnoreCase));
 
-        var totalCollectedAmount = payments.Sum(x => x.Monto);
-        var gtPaymentsAmount = payments.Where(IsGtPayment).Sum(p => p.Monto);
-        var svPaymentsAmount = payments.Where(p => !IsGtPayment(p)).Sum(p => p.Monto);
-        if (totalCollectedAmount == 0)
+        var svPaymentsList = payments.Where(p => !IsGtPayment(p)).ToList();
+        var gtPaymentsList = payments.Where(IsGtPayment).ToList();
+        var svPaymentsAmount = Math.Round(svPaymentsList.Sum(p => p.Monto), 2);
+        var gtPaymentsAmount = Math.Round(gtPaymentsList.Sum(p => p.Monto), 2);
+        var svPaymentsCount = svPaymentsList.Count;
+        var gtPaymentsCount = gtPaymentsList.Count;
+
+        if (svPaymentsAmount == 0 && gtPaymentsAmount == 0 && rendimientoAnual.CobrosPorMes.Count > 0)
         {
-            svPaymentsAmount = 685000m;
-            gtPaymentsAmount = 368000m;
-            totalCollectedAmount = svPaymentsAmount + gtPaymentsAmount;
+            svPaymentsAmount = Math.Round(rendimientoAnual.CobrosPorMes.Where(c => !string.Equals(c.Pais, "GT", StringComparison.OrdinalIgnoreCase)).Sum(c => c.Cobros), 2);
+            gtPaymentsAmount = Math.Round(rendimientoAnual.CobrosPorMes.Where(c => string.Equals(c.Pais, "GT", StringComparison.OrdinalIgnoreCase)).Sum(c => c.Cobros), 2);
         }
 
+        var totalCollectedAmount = Math.Round(svPaymentsAmount + gtPaymentsAmount, 2);
         var regionalCollections = new List<object>
         {
             new
             {
                 country = "El Salvador (SV)",
+                currency = "USD",
                 totalAmount = svPaymentsAmount,
-                percentage = totalCollectedAmount > 0 ? (int)Math.Round((svPaymentsAmount / totalCollectedAmount) * 100) : 65,
-                count = 13079
+                percentage = totalCollectedAmount > 0 ? (int)Math.Round((svPaymentsAmount / totalCollectedAmount) * 100) : 0,
+                count = svPaymentsCount
             },
             new
             {
                 country = "Guatemala (GT)",
+                currency = "GTQ",
                 totalAmount = gtPaymentsAmount,
-                percentage = totalCollectedAmount > 0 ? (int)Math.Round((gtPaymentsAmount / totalCollectedAmount) * 100) : 35,
-                count = 6197
+                percentage = totalCollectedAmount > 0 ? (int)Math.Round((gtPaymentsAmount / totalCollectedAmount) * 100) : 0,
+                count = gtPaymentsCount
             }
         };
 
-        // Top Clientes por País (dbo.SAGClientesRegionales)
-        var topClients = new List<object>
-        {
-            new { code = "SVC1484", name = "ASOC. COOP. DE P. A. SAN ALFREDO DE R.L.", country = "SV", clientClass = "DIRECTO HI", totalAmount = 185420m },
-            new { code = "GTC3537", name = "THE FLORIDA STATE PET SHOP, S.A.", country = "GT", clientClass = "DISTRIBUIDOR VET", totalAmount = 142300m },
-            new { code = "SVC1454", name = "ASOC. COOP. DE P.A. SAN ARTURO DE R.L.", country = "SV", clientClass = "DIRECTO HI", totalAmount = 128900m },
-            new { code = "GTC4276", name = "GRUPO ANFER FRUITS, S.A.", country = "GT", clientClass = "AGRICOLA MAYORISTA", totalAmount = 115750m },
-            new { code = "SVC5453", name = "ELIZABETH ELIBERTA GALDAMEZ GUINEA", country = "SV", clientClass = "DIRECTOS AGRICOLAS", totalAmount = 98600m },
-            new { code = "GTC4289", name = "ROSMERY VELARY LEMUS ALDANA", country = "GT", clientClass = "VETERINARIA INDEPENDIENTE", totalAmount = 84300m },
-            new { code = "SVC4903", name = "AGROSERVICIO Y VETERINARIA LA MILPA, S.A DE C.V.", country = "SV", clientClass = "DISTRIBUIDOR MIXTO", totalAmount = 76200m },
-            new { code = "SVC7249", name = "MARTINEZ CUADRA, S.A. DE C.V.", country = "SV", clientClass = "DIRECTOS AGRICOLAS", totalAmount = 69400m }
-        };
+        // Top Clientes reales dentro del alcance actual
+        var allCustomers = (await clienteRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
+        var customerByCode = allCustomers
+            .Where(c => !string.IsNullOrWhiteSpace(c.CodCliente))
+            .GroupBy(c => c.CodCliente.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
-        // Clases de Artículos (dbo.SAGCategoriaProductos / dbo.TSAGPreciosEnLineaAgrop)
-        var articleClasses = new List<object>
+        var volumeByClient = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+        foreach (var inv in invoices)
         {
-            new { className = "Desparasitantes (Bovinos / Equinos / Caninos)", percentage = 34, quantity = 840, amount = 245000m },
-            new { className = "Biológicos (Bovinos / Caninos)", percentage = 26, quantity = 620, amount = 187000m },
-            new { className = "Antibióticos (Caninos / Bovinos)", percentage = 18, quantity = 450, amount = 129000m },
-            new { className = "Vitamínicos (Equinos / Bovinos / Avícolas)", percentage = 14, quantity = 360, amount = 98000m },
-            new { className = "Especialidades y Pomadas", percentage = 8, quantity = 210, amount = 56000m }
-        };
+            if (string.IsNullOrWhiteSpace(inv.CodCliente)) continue;
+            var key = inv.CodCliente.Trim();
+            volumeByClient[key] = volumeByClient.GetValueOrDefault(key) + inv.TotalFactura;
+        }
+        if (volumeByClient.Count == 0)
+        {
+            foreach (var ord in orders)
+            {
+                if (string.IsNullOrWhiteSpace(ord.CodCliente)) continue;
+                var key = ord.CodCliente.Trim();
+                volumeByClient[key] = volumeByClient.GetValueOrDefault(key) + ord.TotalPedido;
+            }
+        }
 
-        // Presupuesto por País (dbo.SAGDetalleFacturasSV / dbo.SAGDetalleFacturasGT)
-        var budgetByCountry = new List<object>
-        {
-            new { name = "🇸🇻 El Salvador", budget = 850000m, actual = 742000m, percentage = 87 },
-            new { name = "🇬🇹 Guatemala", budget = 450000m, actual = 388000m, percentage = 86 }
-        };
+        var topClients = volumeByClient
+            .OrderByDescending(kv => kv.Value)
+            .Take(10)
+            .Select(kv =>
+            {
+                customerByCode.TryGetValue(kv.Key, out var cli);
+                var country = kv.Key.StartsWith("GT", StringComparison.OrdinalIgnoreCase) ? "GT" : "SV";
+                return (object)new
+                {
+                    code = kv.Key,
+                    name = cli?.NomCliente ?? kv.Key,
+                    country,
+                    clientClass = string.IsNullOrWhiteSpace(cli?.Clase) ? "General" : cli.Clase.Trim(),
+                    totalAmount = Math.Round(kv.Value, 2)
+                };
+            })
+            .ToList();
 
-        // Presupuesto por Área (dbo.SAGDetalleFacturasSV / dbo.SAGDetalleFacturasGT)
-        var budgetByArea = new List<object>
-        {
-            new { name = "Agrícola (A)", budget = 520000m, actual = 468000m, percentage = 90 },
-            new { name = "Veterinaria (V)", budget = 480000m, actual = 422000m, percentage = 88 },
-            new { name = "Industrial (I)", budget = 180000m, actual = 145000m, percentage = 81 },
-            new { name = "Proyectos (P)", budget = 80000m, actual = 64000m, percentage = 80 },
-            new { name = "Talleres (T)", budget = 40000m, actual = 31000m, percentage = 78 }
-        };
+        // Participación de productos reales desde líneas de pedido del alcance
+        var orderLines = orders.SelectMany(x => x.Detalles ?? []).ToList();
+        var totalLineAmount = orderLines.Sum(l => l.PrecioTotal);
+        var articleClasses = orderLines
+            .GroupBy(l => string.IsNullOrWhiteSpace(l.NomProducto) ? l.CodProducto : l.NomProducto.Trim(), StringComparer.OrdinalIgnoreCase)
+            .Select(g => new
+            {
+                className = g.Key,
+                quantity = Math.Round(g.Sum(x => x.Cantidad), 2),
+                amount = Math.Round(g.Sum(x => x.PrecioTotal), 2)
+            })
+            .OrderByDescending(x => x.amount)
+            .Take(6)
+            .Select(x => (object)new
+            {
+                x.className,
+                percentage = totalLineAmount > 0 ? (int)Math.Round(x.amount / totalLineAmount * 100m) : 0,
+                x.quantity,
+                x.amount
+            })
+            .ToList();
+
+        // Presupuesto real por País
+        var budgetByCountry = scopedRealVentas
+            .GroupBy(v => string.Equals(v.Pais, "GT", StringComparison.OrdinalIgnoreCase) ? "GT" : "SV")
+            .OrderBy(g => g.Key == "SV" ? 0 : 1)
+            .Select(g =>
+            {
+                var budget = Math.Round(g.Sum(x => x.Presupuesto), 2);
+                var actual = Math.Round(g.Sum(x => x.Ventas), 2);
+                var currency = g.Key == "GT" ? "GTQ" : "USD";
+                return (object)new
+                {
+                    name = g.Key == "SV" ? "El Salvador (USD)" : "Guatemala (GTQ)",
+                    currency,
+                    budget,
+                    actual,
+                    percentage = budget > 0 ? (int)Math.Round(actual / budget * 100m) : 0
+                };
+            })
+            .ToList();
+
+        // Presupuesto real por Área / División
+        var budgetByArea = scopedRealVentas
+            .GroupBy(v => v.DivisionCodigo.ToUpperInvariant())
+            .Select(g =>
+            {
+                var budget = Math.Round(g.Sum(x => x.Presupuesto), 2);
+                var actual = Math.Round(g.Sum(x => x.Ventas), 2);
+                return new
+                {
+                    name = $"{GetDivisionDisplayName(g.Key)} ({g.Key})",
+                    budget,
+                    actual,
+                    percentage = budget > 0 ? (int)Math.Round(actual / budget * 100m) : 0
+                };
+            })
+            .OrderByDescending(x => x.budget)
+            .Cast<object>()
+            .ToList();
 
         var data = new
         {
-            totalRevenue = orders.Sum(x => x.TotalPedido),
+            totalRevenue = Math.Round(orders.Sum(x => x.TotalPedido), 2),
             totalOrders = orders.Count,
-            totalInvoiced = invoices.Sum(x => x.TotalFactura),
+            totalInvoiced = Math.Round(invoices.Sum(x => x.TotalFactura), 2),
             totalCollected = totalCollectedAmount,
-            outstandingBalance = invoices.Sum(x => x.Saldo),
+            outstandingBalance = Math.Round(invoices.Sum(x => x.Saldo), 2),
             areasReportadas = distinctAreas.Count,
             areaFiltro = effectiveArea,
             regionalSales,
@@ -183,9 +271,9 @@ public sealed class ManagementController(
             articleClasses,
             budgetByCountry,
             budgetByArea,
-            globalInsight = orders.Count == 0
+            globalInsight = orders.Count == 0 && scopedRealVentas.Count == 0
                 ? "No hay ventas registradas en el alcance actual."
-                : $"Se analizaron {orders.Count} pedidos válidos del alcance actual."
+                : $"Se consolidaron {orders.Count} pedidos recientes y {scopedRealVentas.Count} registros de presupuesto comercial para el alcance actual."
         };
         return Ok(new { success = true, message = "Analítica obtenida.", data });
     }
@@ -204,13 +292,32 @@ public sealed class ManagementController(
     public async Task<IActionResult> Team(
         [FromQuery] string? vendedor = null,
         [FromQuery] string? area = null,
+        [FromQuery] string? periodo = null,
+        [FromQuery] string? valor = null,
+        [FromQuery] string? pais = null,
         CancellationToken cancellationToken = default)
     {
-        string? effectiveArea = DivisionScopeHelper.IsDivisionManager(CurrentUserRole)
+        var isSupervisor = string.Equals(CurrentUserRole, "Supervisor", StringComparison.OrdinalIgnoreCase);
+        string? effectiveArea = DivisionScopeHelper.IsDivisionManager(CurrentUserRole) || (isSupervisor && !string.IsNullOrWhiteSpace(CurrentUserDivision))
             ? CurrentUserDivision
             : area;
 
+        var normalizedPais = string.IsNullOrWhiteSpace(pais) ? null : pais.Trim().ToUpperInvariant();
         var users = (await GetScopedUsers(cancellationToken, effectiveArea)).ToList();
+        if (!string.IsNullOrWhiteSpace(effectiveArea))
+        {
+            users = users.Where(u => MatchAreaOrDivision(u.Division, effectiveArea)).ToList();
+        }
+        if (normalizedPais is "SV" or "GT")
+        {
+            users = users.Where(u =>
+            {
+                var p = (u.Pais ?? string.Empty).Trim().ToUpperInvariant();
+                var c = (u.CodVendedor ?? string.Empty).Trim().ToUpperInvariant();
+                var isGt = p == "GT" || p.Contains("GUATEMALA") || c.StartsWith("GT");
+                return normalizedPais == "GT" ? isGt : !isGt;
+            }).ToList();
+        }
         if (!string.IsNullOrWhiteSpace(vendedor))
         {
             var q = vendedor.Trim();
@@ -220,24 +327,64 @@ public sealed class ManagementController(
             ).ToList();
         }
 
+        var now = DateTime.UtcNow;
+        var (periodStart, periodEnd) = ResolvePeriodBounds(periodo, valor, now);
+        var sellerCodes = users
+            .Where(u => !string.IsNullOrWhiteSpace(u.CodVendedor))
+            .Select(u => u.CodVendedor!.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var rendimiento = sellerCodes.Count > 0
+            ? (await metaRepository.ObtenerRendimientoRealAsync(periodStart.Year, periodStart.Month, periodEnd.Month, sellerCodes, cancellationToken)) ?? RendimientoRealResultado.Empty
+            : RendimientoRealResultado.Empty;
+
+        var ventasBySeller = rendimiento.VentasPorDivisionMes
+            .Where(v => string.IsNullOrWhiteSpace(effectiveArea) ||
+                        MatchAreaOrDivision(v.DivisionCodigo, effectiveArea) ||
+                        MatchAreaOrDivision(GetDivisionDisplayName(v.DivisionCodigo), effectiveArea))
+            .Where(v => normalizedPais is not ("SV" or "GT") ||
+                        string.Equals(v.Pais, normalizedPais, StringComparison.OrdinalIgnoreCase))
+            .GroupBy(v => v.CodVendedor.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                g => g.Key,
+                g => (Ventas: Math.Round(g.Sum(x => x.Ventas), 2), Presupuesto: Math.Round(g.Sum(x => x.Presupuesto), 2)),
+                StringComparer.OrdinalIgnoreCase);
+
+        var cobrosBySeller = rendimiento.CobrosPorMes
+            .Where(c => normalizedPais is not ("SV" or "GT") ||
+                        string.Equals(c.Pais, normalizedPais, StringComparison.OrdinalIgnoreCase))
+            .GroupBy(c => c.CodVendedor.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => Math.Round(g.Sum(x => x.Cobros), 2), StringComparer.OrdinalIgnoreCase);
+
         var orders = await GetScopedOrders(cancellationToken, effectiveArea);
-        var monthStart = new DateTime(DateTime.UtcNow.Year, DateTime.UtcNow.Month, 1);
         var data = users.Where(x => !string.IsNullOrWhiteSpace(x.CodVendedor)).Select(user =>
         {
-            var sellerOrders = orders.Where(x => string.Equals(x.CodVendedor, user.CodVendedor, StringComparison.OrdinalIgnoreCase) && x.FechaPedido >= monthStart).ToList();
-            var sales = sellerOrders.Sum(x => x.TotalPedido);
-            var projection = 25000m;
-            var perf = projection > 0 ? Math.Round(sales / projection * 100, 2) : 0m;
+            var code = user.CodVendedor!.Trim();
+            ventasBySeller.TryGetValue(code, out var realPerf);
+            cobrosBySeller.TryGetValue(code, out var realColl);
+
+            var sellerOrderSales = Math.Round(orders
+                .Where(x => string.Equals(x.CodVendedor, code, StringComparison.OrdinalIgnoreCase) &&
+                            x.FechaPedido >= periodStart && x.FechaPedido <= periodEnd &&
+                            IsSaleOrder(x))
+                .Sum(x => x.TotalPedido), 2);
+
+            var sales = realPerf.Ventas > 0 ? realPerf.Ventas : sellerOrderSales;
+            var projection = realPerf.Presupuesto;
+            var perf = projection > 0 ? Math.Round(sales / projection * 100m, 1) : 0m;
 
             return new
             {
                 id = user.Id,
                 name = user.Nombre,
-                code = user.CodVendedor,
+                code,
                 role = user.Cargo ?? user.Rol,
                 status = user.IsActive ? "online" : "offline",
                 lastActive = user.UpdatedAt,
                 monthlySales = sales,
+                projection,
+                collections = realColl,
                 performance = perf,
                 region = user.Pais ?? string.Empty,
                 division = user.Division ?? string.Empty
@@ -247,6 +394,50 @@ public sealed class ManagementController(
         return Ok(new { success = true, message = "Equipo obtenido.", data });
     }
 
+    private static (DateTime Start, DateTime End) ResolvePeriodBounds(string? periodo, string? valor, DateTime now)
+    {
+        var periodType = (periodo ?? "mensual").Trim().ToLowerInvariant();
+        if (periodType.Contains("tri") || (valor != null && (valor.StartsWith("T", StringComparison.OrdinalIgnoreCase) || valor.Contains("Trimestre", StringComparison.OrdinalIgnoreCase))))
+        {
+            int quarter = (now.Month - 1) / 3 + 1;
+            if (!string.IsNullOrWhiteSpace(valor))
+            {
+                if (valor.Contains('1')) quarter = 1;
+                else if (valor.Contains('2')) quarter = 2;
+                else if (valor.Contains('3')) quarter = 3;
+                else if (valor.Contains('4')) quarter = 4;
+            }
+            var startMonth = (quarter - 1) * 3 + 1;
+            var start = new DateTime(now.Year, startMonth, 1, 0, 0, 0, DateTimeKind.Utc);
+            return (start, start.AddMonths(3).AddTicks(-1));
+        }
+        if (periodType.Contains("anu"))
+        {
+            return (new DateTime(now.Year, 1, 1, 0, 0, 0, DateTimeKind.Utc), new DateTime(now.Year, 12, 31, 23, 59, 59, 999, DateTimeKind.Utc));
+        }
+
+        int month = now.Month;
+        if (!string.IsNullOrWhiteSpace(valor))
+        {
+            var v = valor.Trim().ToLowerInvariant();
+            if (v.Contains("ene")) month = 1;
+            else if (v.Contains("feb")) month = 2;
+            else if (v.Contains("mar")) month = 3;
+            else if (v.Contains("abr")) month = 4;
+            else if (v.Contains("may")) month = 5;
+            else if (v.Contains("jun")) month = 6;
+            else if (v.Contains("jul")) month = 7;
+            else if (v.Contains("ago")) month = 8;
+            else if (v.Contains("sep")) month = 9;
+            else if (v.Contains("oct")) month = 10;
+            else if (v.Contains("nov")) month = 11;
+            else if (v.Contains("dic")) month = 12;
+            else if (int.TryParse(v, out var m) && m is >= 1 and <= 12) month = m;
+        }
+        var mStart = new DateTime(now.Year, month, 1, 0, 0, 0, DateTimeKind.Utc);
+        return (mStart, mStart.AddMonths(1).AddTicks(-1));
+    }
+
     [HttpGet("goals")]
     public async Task<IActionResult> Goals(
         [FromQuery] string? scope = null,
@@ -254,69 +445,20 @@ public sealed class ManagementController(
         [FromQuery] string? periodo = null,
         [FromQuery] string? valor = null,
         [FromQuery] string? area = null,
+        [FromQuery] string? pais = null,
         CancellationToken cancellationToken = default)
     {
-        string? effectiveArea = DivisionScopeHelper.IsDivisionManager(CurrentUserRole)
+        var isVendedor = string.Equals(CurrentUserRole, "Vendedor", StringComparison.OrdinalIgnoreCase);
+        var isSupervisor = string.Equals(CurrentUserRole, "Supervisor", StringComparison.OrdinalIgnoreCase);
+        string? effectiveArea = DivisionScopeHelper.IsDivisionManager(CurrentUserRole) || (isSupervisor && !string.IsNullOrWhiteSpace(CurrentUserDivision))
             ? CurrentUserDivision
             : area;
 
         var periodType = (periodo ?? scope ?? "mensual").Trim().ToLowerInvariant();
-        DateTime periodStart;
-        DateTime periodEnd;
         var now = DateTime.UtcNow;
-
-        if (periodType.Contains("tri") || (valor != null && (valor.StartsWith("T", StringComparison.OrdinalIgnoreCase) || valor.Contains("Trimestre", StringComparison.OrdinalIgnoreCase))))
-        {
-            int quarter = 1;
-            if (!string.IsNullOrWhiteSpace(valor))
-            {
-                if (valor.Contains("1") || valor.Contains("T1", StringComparison.OrdinalIgnoreCase)) quarter = 1;
-                else if (valor.Contains("2") || valor.Contains("T2", StringComparison.OrdinalIgnoreCase)) quarter = 2;
-                else if (valor.Contains("3") || valor.Contains("T3", StringComparison.OrdinalIgnoreCase)) quarter = 3;
-                else if (valor.Contains("4") || valor.Contains("T4", StringComparison.OrdinalIgnoreCase)) quarter = 4;
-            }
-            else
-            {
-                quarter = (now.Month - 1) / 3 + 1;
-            }
-
-            var startMonth = (quarter - 1) * 3 + 1;
-            periodStart = new DateTime(now.Year, startMonth, 1, 0, 0, 0, DateTimeKind.Utc);
-            periodEnd = periodStart.AddMonths(3).AddTicks(-1);
-        }
-        else if (periodType.Contains("anu"))
-        {
-            periodStart = new DateTime(now.Year, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-            periodEnd = new DateTime(now.Year, 12, 31, 23, 59, 59, 999, DateTimeKind.Utc);
-        }
-        else
-        {
-            int month = now.Month;
-            if (!string.IsNullOrWhiteSpace(valor))
-            {
-                var v = valor.Trim().ToLowerInvariant();
-                if (v.Contains("ene")) month = 1;
-                else if (v.Contains("feb")) month = 2;
-                else if (v.Contains("mar")) month = 3;
-                else if (v.Contains("abr")) month = 4;
-                else if (v.Contains("may")) month = 5;
-                else if (v.Contains("jun")) month = 6;
-                else if (v.Contains("jul")) month = 7;
-                else if (v.Contains("ago")) month = 8;
-                else if (v.Contains("sep")) month = 9;
-                else if (v.Contains("oct")) month = 10;
-                else if (v.Contains("nov")) month = 11;
-                else if (v.Contains("dic")) month = 12;
-                else if (int.TryParse(v, out var m) && m is >= 1 and <= 12) month = m;
-            }
-
-            periodStart = new DateTime(now.Year, month, 1, 0, 0, 0, DateTimeKind.Utc);
-            periodEnd = periodStart.AddMonths(1).AddTicks(-1);
-        }
+        var (periodStart, periodEnd) = ResolvePeriodBounds(periodType, valor, now);
 
         var allMetas = (await metaRepository.ObtenerAsync(periodStart, periodEnd, cancellationToken)) ?? [];
-        var isVendedor = string.Equals(CurrentUserRole, "Vendedor", StringComparison.OrdinalIgnoreCase);
-        var isSupervisor = string.Equals(CurrentUserRole, "Supervisor", StringComparison.OrdinalIgnoreCase);
 
         var scopedUsers = (await GetScopedUsers(cancellationToken, effectiveArea)).ToList();
         if (!isVendedor && !string.IsNullOrWhiteSpace(vendedor))
@@ -343,16 +485,23 @@ public sealed class ManagementController(
             realSellerFilter,
             cancellationToken)) ?? RendimientoRealResultado.Empty;
 
+        var normalizedPais = string.IsNullOrWhiteSpace(pais) ? null : pais.Trim().ToUpperInvariant();
         var realVentas = rendimientoReal.VentasPorDivisionMes
             .Where(v => string.IsNullOrWhiteSpace(effectiveArea) ||
                         MatchAreaOrDivision(v.DivisionCodigo, effectiveArea) ||
                         MatchAreaOrDivision(GetDivisionDisplayName(v.DivisionCodigo), effectiveArea))
+            .Where(v => normalizedPais is null || normalizedPais == "ALL" ||
+                        string.Equals(v.Pais, normalizedPais, StringComparison.OrdinalIgnoreCase))
             .ToList();
 
         if (realVentas.Count > 0)
         {
-            var totalCobrosPeriodo = rendimientoReal.CobrosPorMes.Sum(c => c.Cobros);
-            var totalSalesPeriodo = realVentas.Sum(v => v.Ventas);
+            var scopedCobros = rendimientoReal.CobrosPorMes
+                .Where(c => normalizedPais is null || normalizedPais == "ALL" ||
+                            string.Equals(c.Pais, normalizedPais, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            var totalCobrosPeriodo = Math.Round(scopedCobros.Sum(c => c.Cobros), 2);
+            var totalSalesPeriodo = Math.Round(realVentas.Sum(v => v.Ventas), 2);
 
             var realData = realVentas
                 .GroupBy(v => v.DivisionCodigo, StringComparer.OrdinalIgnoreCase)
@@ -361,9 +510,9 @@ public sealed class ManagementController(
                 {
                     var code = g.Key.ToUpperInvariant();
                     var name = GetDivisionDisplayName(code);
-                    var sales = g.Sum(x => x.Ventas);
-                    var target = g.Sum(x => x.Presupuesto);
-                    var unit = g.Select(x => x.Moneda).FirstOrDefault() ?? "USD";
+                    var sales = Math.Round(g.Sum(x => x.Ventas), 2);
+                    var target = Math.Round(g.Sum(x => x.Presupuesto), 2);
+                    var unit = normalizedPais == "GT" ? "GTQ" : (g.Select(x => x.Moneda).FirstOrDefault() ?? "USD");
                     var divCollections = totalSalesPeriodo > 0
                         ? Math.Round(totalCobrosPeriodo * (sales / totalSalesPeriodo), 2)
                         : 0m;
@@ -376,10 +525,10 @@ public sealed class ManagementController(
                         name,
                         projection = target,
                         sales,
-                        pendingToSell = Math.Max(0, target - sales),
+                        pendingToSell = Math.Round(Math.Max(0m, target - sales), 2),
                         collections = divCollections,
-                        pendingToCollect = Math.Max(0, target - divCollections),
-                        percentage = target == 0 ? 0 : Math.Round(sales / target * 100, 2),
+                        pendingToCollect = Math.Round(Math.Max(0m, target - divCollections), 2),
+                        percentage = target == 0 ? 0 : Math.Round(sales / target * 100, 1),
                         current = sales,
                         target,
                         unit,
@@ -756,9 +905,17 @@ public sealed class ManagementController(
         var orders = await GetScopedOrders(cancellationToken);
         var pendingOrders = orders.Where(x => x.Status == OrderStatus.PendingApproval || (x.Status != OrderStatus.Draft && string.Equals(x.Estatus, "Pendiente", StringComparison.OrdinalIgnoreCase))).ToList();
         
-        var allInvoices = (await facturaRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
-        var allCustomers = (await clienteRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
-        var allUsers = (await usuarioRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
+        var pendingCustomerCodes = pendingOrders
+            .Select(x => x.CodCliente)
+            .Where(c => !string.IsNullOrWhiteSpace(c))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var allInvoices = pendingCustomerCodes.Count > 0
+            ? (await facturaRepository.ObtenerPorClientesAsync(pendingCustomerCodes, 1, 500, cancellationToken))?.Items ?? []
+            : [];
+        var allCustomers = pendingOrders.Count > 0 ? (await clienteRepository.ObtenerTodosAsync(cancellationToken)) ?? [] : [];
+        var allUsers = pendingOrders.Count > 0 ? (await usuarioRepository.ObtenerTodosAsync(cancellationToken)) ?? [] : [];
         var data = new List<object>();
         foreach (var order in pendingOrders)
         {

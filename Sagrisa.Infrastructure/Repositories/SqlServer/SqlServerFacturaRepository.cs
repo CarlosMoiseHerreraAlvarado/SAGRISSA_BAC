@@ -1,4 +1,5 @@
 ﻿using System.Data;
+using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 using Sagrisa.Application.DTOs.Facturas;
 using Sagrisa.Application.Interfaces.Repositories;
@@ -13,28 +14,56 @@ public sealed class SqlServerFacturaRepository(SagrisaDbContext db) : IFacturaRe
 {
     public async Task<IReadOnlyCollection<Factura>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
     {
-        var source = await ObtenerQueryAsync(cancellationToken);
-        return await source.OrderByDescending(x => x.FechaEmision).ToListAsync(cancellationToken);
+        if (!db.Database.IsSqlServer())
+            return await db.Facturas.AsNoTracking().OrderByDescending(x => x.FechaEmision).ToListAsync(cancellationToken);
+
+        // En Movil virgen (0% DDL), consultamos facturas pendientes + historial reciente (12 meses) sin subconsultas O(N^2)
+        var cutoff = DateTime.UtcNow.AddMonths(-12);
+        return await QueryNativeFacturasAsync(
+            codCliente: null,
+            codClientesCsv: null,
+            numFactura: null,
+            histCutoff: cutoff,
+            maxHistPerCountry: 2000,
+            cancellationToken: cancellationToken);
     }
 
     public async Task<PagedResult<Factura>> ObtenerPaginadoAsync(int pageNumber, int pageSize, string? codCliente, CancellationToken cancellationToken = default)
     {
-        var source = await ObtenerQueryAsync(cancellationToken);
-        if (!string.IsNullOrWhiteSpace(codCliente))
-            source = source.Where(x => x.CodCliente == codCliente.Trim());
+        var page = Math.Max(1, pageNumber);
+        var size = Math.Clamp(pageSize, 1, 500);
 
-        var total = await source.CountAsync(cancellationToken);
-        var items = await source.OrderByDescending(x => x.FechaEmision)
-            .Skip((pageNumber - 1) * pageSize)
-            .Take(pageSize)
-            .ToListAsync(cancellationToken);
+        if (!db.Database.IsSqlServer())
+        {
+            var source = db.Facturas.AsNoTracking();
+            if (!string.IsNullOrWhiteSpace(codCliente))
+                source = source.Where(x => x.CodCliente == codCliente.Trim());
 
+            var totalMem = await source.CountAsync(cancellationToken);
+            var itemsMem = await source.OrderByDescending(x => x.FechaEmision)
+                .Skip((page - 1) * size)
+                .Take(size)
+                .ToListAsync(cancellationToken);
+
+            return new PagedResult<Factura> { Items = itemsMem, PageNumber = page, PageSize = size, TotalCount = totalMem };
+        }
+
+        var trimmedClient = string.IsNullOrWhiteSpace(codCliente) ? null : codCliente.Trim();
+        var all = await QueryNativeFacturasAsync(
+            codCliente: trimmedClient,
+            codClientesCsv: null,
+            numFactura: null,
+            histCutoff: trimmedClient is null ? DateTime.UtcNow.AddMonths(-12) : null,
+            maxHistPerCountry: trimmedClient is null ? Math.Max(page * size, 500) : null,
+            cancellationToken: cancellationToken);
+
+        var items = all.Skip((page - 1) * size).Take(size).ToList();
         return new PagedResult<Factura>
         {
             Items = items,
-            PageNumber = pageNumber,
-            PageSize = pageSize,
-            TotalCount = total
+            PageNumber = page,
+            PageSize = size,
+            TotalCount = all.Count
         };
     }
 
@@ -58,32 +87,70 @@ public sealed class SqlServerFacturaRepository(SagrisaDbContext db) : IFacturaRe
             return new PagedResult<Factura> { Items = [], PageNumber = page, PageSize = size, TotalCount = 0 };
         }
 
-        var source = (await ObtenerQueryAsync(cancellationToken)).Where(x => normalized.Contains(x.CodCliente));
-        var total = await source.CountAsync(cancellationToken);
-        var items = await source.OrderByDescending(x => x.FechaEmision)
-            .Skip((page - 1) * size)
-            .Take(size)
-            .ToListAsync(cancellationToken);
+        if (!db.Database.IsSqlServer())
+        {
+            var source = db.Facturas.AsNoTracking().Where(x => normalized.Contains(x.CodCliente));
+            var totalMem = await source.CountAsync(cancellationToken);
+            var itemsMem = await source.OrderByDescending(x => x.FechaEmision)
+                .Skip((page - 1) * size)
+                .Take(size)
+                .ToListAsync(cancellationToken);
 
+            return new PagedResult<Factura> { Items = itemsMem, PageNumber = page, PageSize = size, TotalCount = totalMem };
+        }
+
+        var csv = string.Join(",", normalized);
+        var all = await QueryNativeFacturasAsync(
+            codCliente: null,
+            codClientesCsv: csv,
+            numFactura: null,
+            histCutoff: normalized.Count > 25 ? DateTime.UtcNow.AddMonths(-12) : null,
+            maxHistPerCountry: normalized.Count > 25 ? Math.Max(page * size, 1000) : null,
+            cancellationToken: cancellationToken);
+
+        var items = all.Skip((page - 1) * size).Take(size).ToList();
         return new PagedResult<Factura>
         {
             Items = items,
             PageNumber = page,
             PageSize = size,
-            TotalCount = total
+            TotalCount = all.Count
         };
     }
 
     public async Task<Factura?> ObtenerPorNumeroAsync(string numFactura, CancellationToken cancellationToken = default)
     {
-        var source = await ObtenerQueryAsync(cancellationToken);
-        return await source.FirstOrDefaultAsync(x => x.NumFactura == numFactura.Trim(), cancellationToken);
+        if (string.IsNullOrWhiteSpace(numFactura)) return null;
+        var trimmed = numFactura.Trim();
+
+        if (!db.Database.IsSqlServer())
+            return await db.Facturas.AsNoTracking().FirstOrDefaultAsync(x => x.NumFactura == trimmed, cancellationToken);
+
+        var list = await QueryNativeFacturasAsync(
+            codCliente: null,
+            codClientesCsv: null,
+            numFactura: trimmed,
+            histCutoff: null,
+            maxHistPerCountry: null,
+            cancellationToken: cancellationToken);
+
+        return list.FirstOrDefault();
     }
 
     public async Task<Factura?> ObtenerPorIdAsync(Guid id, CancellationToken cancellationToken = default)
     {
-        var source = await ObtenerQueryAsync(cancellationToken);
-        return await source.FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
+        if (!db.Database.IsSqlServer())
+            return await db.Facturas.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
+
+        var list = await QueryNativeFacturasAsync(
+            codCliente: null,
+            codClientesCsv: null,
+            numFactura: null,
+            histCutoff: DateTime.UtcNow.AddMonths(-24),
+            maxHistPerCountry: 3000,
+            cancellationToken: cancellationToken);
+
+        return list.FirstOrDefault(x => x.Id == id);
     }
 
     public async Task<bool> AplicarPagoAsync(Guid facturaId, decimal monto, CancellationToken cancellationToken = default)
@@ -155,11 +222,14 @@ public sealed class SqlServerFacturaRepository(SagrisaDbContext db) : IFacturaRe
         return list;
     }
 
-    private async Task<IQueryable<Factura>> ObtenerQueryAsync(CancellationToken cancellationToken)
+    private async Task<List<Factura>> QueryNativeFacturasAsync(
+        string? codCliente,
+        string? codClientesCsv,
+        string? numFactura,
+        DateTime? histCutoff,
+        int? maxHistPerCountry,
+        CancellationToken cancellationToken)
     {
-        if (!db.Database.IsSqlServer())
-            return db.Facturas.AsNoTracking();
-
         var conn = db.Database.GetDbConnection();
         if (conn.State != ConnectionState.Open)
             await conn.OpenAsync(cancellationToken);
@@ -170,99 +240,170 @@ public sealed class SqlServerFacturaRepository(SagrisaDbContext db) : IFacturaRe
         var hasHistGt = await ObjectExistsAsync(conn, "dbo.TSAGFacturasHApp_GT", null, cancellationToken);
 
         if (!hasPendSv && !hasPendGt && !hasHistSv && !hasHistGt)
-            return db.Facturas.AsNoTracking();
+            return await db.Facturas.AsNoTracking().OrderByDescending(x => x.FechaEmision).ToListAsync(cancellationToken);
+
+        var pendWhere = BuildWhereClause("f.CodigoCliente", "f.Factura", codCliente, codClientesCsv, numFactura, null);
+        var histWhere = BuildWhereClause("h.CodCliente", "h.Documento", codCliente, codClientesCsv, numFactura, histCutoff);
+        var topClause = maxHistPerCountry.HasValue ? $"TOP ({maxHistPerCountry.Value}) " : string.Empty;
 
         var parts = new List<string>(4);
         if (hasPendSv)
         {
-            parts.Add(@"
+            parts.Add($@"
 SELECT
+    1 AS prio,
     CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(f.Factura)) + '_' + RTRIM(LTRIM(f.CodigoCliente)))) AS id,
     RTRIM(LTRIM(f.Factura))                                                  AS num_factura,
-    CONVERT(uniqueidentifier, NULL)                                          AS order_id,
     RTRIM(LTRIM(f.CodigoCliente))                                            AS cod_cliente,
     CONVERT(datetime2(3), DATEADD(DAY, -30, f.FechaVence))                   AS fecha_emision,
     CONVERT(datetime2(3), f.FechaVence)                                      AS fecha_vencimiento,
     CONVERT(decimal(18,2), ISNULL(f.Saldo, 0))                               AS total_factura,
     CONVERT(decimal(18,2), ISNULL(f.Saldo, 0))                               AS saldo,
-    CONVERT(smallint, 1)                                                     AS status,
-    CONVERT(nvarchar(500), NULL)                                             AS pdf_url,
-    SYSUTCDATETIME()                                                         AS created_at
+    CONVERT(smallint, 1)                                                     AS status
 FROM dbo.SAGListadoFacturasSV f
-WHERE f.Factura IS NOT NULL AND RTRIM(LTRIM(f.Factura)) <> ''");
+WHERE f.Factura IS NOT NULL AND RTRIM(LTRIM(f.Factura)) <> ''{pendWhere}");
         }
 
         if (hasPendGt)
         {
-            var excludeSv = hasPendSv ? " AND RTRIM(LTRIM(f.Factura)) NOT IN (SELECT RTRIM(LTRIM(Factura)) FROM dbo.SAGListadoFacturasSV WHERE Factura IS NOT NULL)" : string.Empty;
             parts.Add($@"
 SELECT
+    2 AS prio,
     CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(f.Factura)) + '_' + RTRIM(LTRIM(f.CodigoCliente)))) AS id,
     RTRIM(LTRIM(f.Factura))                                                  AS num_factura,
-    CONVERT(uniqueidentifier, NULL)                                          AS order_id,
     RTRIM(LTRIM(f.CodigoCliente))                                            AS cod_cliente,
     CONVERT(datetime2(3), DATEADD(DAY, -30, f.FechaVence))                   AS fecha_emision,
     CONVERT(datetime2(3), f.FechaVence)                                      AS fecha_vencimiento,
     CONVERT(decimal(18,2), ISNULL(f.Saldo, 0))                               AS total_factura,
     CONVERT(decimal(18,2), ISNULL(f.Saldo, 0))                               AS saldo,
-    CONVERT(smallint, 1)                                                     AS status,
-    CONVERT(nvarchar(500), NULL)                                             AS pdf_url,
-    SYSUTCDATETIME()                                                         AS created_at
+    CONVERT(smallint, 1)                                                     AS status
 FROM dbo.SAGListadoFacturasGT f
-WHERE f.Factura IS NOT NULL AND RTRIM(LTRIM(f.Factura)) <> ''{excludeSv}");
+WHERE f.Factura IS NOT NULL AND RTRIM(LTRIM(f.Factura)) <> ''{pendWhere}");
         }
 
         if (hasHistSv)
         {
-            var excludePending = hasPendSv ? " AND NOT EXISTS (SELECT 1 FROM dbo.SAGListadoFacturasSV p WHERE RTRIM(LTRIM(p.Factura)) = RTRIM(LTRIM(h.Documento)))" : string.Empty;
-            parts.Add($@"
-SELECT
-    CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(h.Documento)) + '_' + RTRIM(LTRIM(h.CodCliente)))) AS id,
-    RTRIM(LTRIM(h.Documento))                                                AS num_factura,
-    CONVERT(uniqueidentifier, NULL)                                          AS order_id,
-    RTRIM(LTRIM(h.CodCliente))                                               AS cod_cliente,
-    CONVERT(datetime2(3), MIN(h.FechaDoc))                                   AS fecha_emision,
-    CONVERT(datetime2(3), DATEADD(DAY, 30, MIN(h.FechaDoc)))                 AS fecha_vencimiento,
-    CONVERT(decimal(18,2), SUM(ISNULL(h.TotalPrecio, 0)))                    AS total_factura,
-    CONVERT(decimal(18,2), 0)                                                AS saldo,
-    CONVERT(smallint, 4)                                                     AS status,
-    CONVERT(nvarchar(500), NULL)                                             AS pdf_url,
-    SYSUTCDATETIME()                                                         AS created_at
-FROM dbo.TSAGFacturasHApp h
-WHERE h.Documento IS NOT NULL AND RTRIM(LTRIM(h.Documento)) <> ''
-  AND h.CodCliente IS NOT NULL AND RTRIM(LTRIM(h.CodCliente)) <> ''{excludePending}
-GROUP BY RTRIM(LTRIM(h.Documento)), RTRIM(LTRIM(h.CodCliente))");
+            var histSvBody = $@"
+    SELECT {topClause}
+        3 AS prio,
+        CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(h.Documento)) + '_' + RTRIM(LTRIM(h.CodCliente)))) AS id,
+        RTRIM(LTRIM(h.Documento))                                                AS num_factura,
+        RTRIM(LTRIM(h.CodCliente))                                               AS cod_cliente,
+        CONVERT(datetime2(3), MIN(h.FechaDoc))                                   AS fecha_emision,
+        CONVERT(datetime2(3), DATEADD(DAY, 30, MIN(h.FechaDoc)))                 AS fecha_vencimiento,
+        CONVERT(decimal(18,2), SUM(ISNULL(h.TotalPrecio, 0)))                    AS total_factura,
+        CONVERT(decimal(18,2), 0)                                                AS saldo,
+        CONVERT(smallint, 4)                                                     AS status
+    FROM dbo.TSAGFacturasHApp h
+    WHERE h.Documento IS NOT NULL AND RTRIM(LTRIM(h.Documento)) <> ''
+      AND h.CodCliente IS NOT NULL AND RTRIM(LTRIM(h.CodCliente)) <> ''{histWhere}
+    GROUP BY RTRIM(LTRIM(h.Documento)), RTRIM(LTRIM(h.CodCliente))";
+
+            parts.Add(maxHistPerCountry.HasValue
+                ? $"SELECT * FROM (\n{histSvBody}\n    ORDER BY MIN(h.FechaDoc) DESC\n) hist_sv"
+                : histSvBody);
         }
 
         if (hasHistGt)
         {
-            var excludePendingGt = hasPendGt ? " AND NOT EXISTS (SELECT 1 FROM dbo.SAGListadoFacturasGT p WHERE RTRIM(LTRIM(p.Factura)) = RTRIM(LTRIM(h.Documento)))" : string.Empty;
-            var excludeHistSv = hasHistSv ? " AND NOT EXISTS (SELECT 1 FROM dbo.TSAGFacturasHApp s WHERE RTRIM(LTRIM(s.Documento)) = RTRIM(LTRIM(h.Documento)))" : string.Empty;
-            parts.Add($@"
-SELECT
-    CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(h.Documento)) + '_' + RTRIM(LTRIM(h.CodCliente)))) AS id,
-    RTRIM(LTRIM(h.Documento))                                                AS num_factura,
-    CONVERT(uniqueidentifier, NULL)                                          AS order_id,
-    RTRIM(LTRIM(h.CodCliente))                                               AS cod_cliente,
-    CONVERT(datetime2(3), MIN(h.FechaDoc))                                   AS fecha_emision,
-    CONVERT(datetime2(3), DATEADD(DAY, 30, MIN(h.FechaDoc)))                 AS fecha_vencimiento,
-    CONVERT(decimal(18,2), SUM(ISNULL(h.TotalPrecio, 0)))                    AS total_factura,
-    CONVERT(decimal(18,2), 0)                                                AS saldo,
-    CONVERT(smallint, 4)                                                     AS status,
-    CONVERT(nvarchar(500), NULL)                                             AS pdf_url,
-    SYSUTCDATETIME()                                                         AS created_at
-FROM dbo.TSAGFacturasHApp_GT h
-WHERE h.Documento IS NOT NULL AND RTRIM(LTRIM(h.Documento)) <> ''
-  AND h.CodCliente IS NOT NULL AND RTRIM(LTRIM(h.CodCliente)) <> ''{excludePendingGt}{excludeHistSv}
-GROUP BY RTRIM(LTRIM(h.Documento)), RTRIM(LTRIM(h.CodCliente))");
+            var histGtBody = $@"
+    SELECT {topClause}
+        4 AS prio,
+        CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(h.Documento)) + '_' + RTRIM(LTRIM(h.CodCliente)))) AS id,
+        RTRIM(LTRIM(h.Documento))                                                AS num_factura,
+        RTRIM(LTRIM(h.CodCliente))                                               AS cod_cliente,
+        CONVERT(datetime2(3), MIN(h.FechaDoc))                                   AS fecha_emision,
+        CONVERT(datetime2(3), DATEADD(DAY, 30, MIN(h.FechaDoc)))                 AS fecha_vencimiento,
+        CONVERT(decimal(18,2), SUM(ISNULL(h.TotalPrecio, 0)))                    AS total_factura,
+        CONVERT(decimal(18,2), 0)                                                AS saldo,
+        CONVERT(smallint, 4)                                                     AS status
+    FROM dbo.TSAGFacturasHApp_GT h
+    WHERE h.Documento IS NOT NULL AND RTRIM(LTRIM(h.Documento)) <> ''
+      AND h.CodCliente IS NOT NULL AND RTRIM(LTRIM(h.CodCliente)) <> ''{histWhere}
+    GROUP BY RTRIM(LTRIM(h.Documento)), RTRIM(LTRIM(h.CodCliente))";
+
+            parts.Add(maxHistPerCountry.HasValue
+                ? $"SELECT * FROM (\n{histGtBody}\n    ORDER BY MIN(h.FechaDoc) DESC\n) hist_gt"
+                : histGtBody);
         }
 
-        var sql = string.Join("\nUNION ALL\n", parts);
-        return db.Facturas.FromSqlRaw(sql).AsNoTracking();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = string.Join("\nUNION ALL\n", parts);
+        if (!string.IsNullOrWhiteSpace(codCliente)) AddParam(cmd, "@cli", codCliente);
+        if (!string.IsNullOrWhiteSpace(codClientesCsv)) AddParam(cmd, "@csv", codClientesCsv);
+        if (!string.IsNullOrWhiteSpace(numFactura)) AddParam(cmd, "@num", numFactura);
+        if (histCutoff.HasValue) AddParam(cmd, "@cutoff", histCutoff.Value);
+
+        var bestByNum = new Dictionary<string, (int Prio, Factura Item)>(StringComparer.OrdinalIgnoreCase);
+        using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        var now = DateTime.UtcNow;
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var prio = reader.GetInt32(0);
+            var id = reader.GetGuid(1);
+            var num = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
+            var cli = reader.IsDBNull(3) ? string.Empty : reader.GetString(3);
+            var emision = reader.IsDBNull(4) ? now : reader.GetDateTime(4);
+            var vence = reader.IsDBNull(5) ? emision.AddDays(30) : reader.GetDateTime(5);
+            var total = reader.IsDBNull(6) ? 0m : reader.GetDecimal(6);
+            var saldo = reader.IsDBNull(7) ? 0m : reader.GetDecimal(7);
+            var statusVal = reader.IsDBNull(8) ? (short)1 : reader.GetInt16(8);
+
+            if (bestByNum.TryGetValue(num, out var existing) && existing.Prio <= prio)
+                continue;
+
+            bestByNum[num] = (prio, new Factura
+            {
+                Id = id,
+                NumFactura = num,
+                OrderId = null,
+                CodCliente = cli,
+                FechaEmision = emision,
+                FechaVencimiento = vence,
+                TotalFactura = total,
+                Saldo = saldo,
+                Status = (InvoiceStatus)statusVal,
+                PdfUrl = null,
+                CreatedAt = now
+            });
+        }
+
+        return bestByNum.Values
+            .Select(x => x.Item)
+            .OrderByDescending(x => x.FechaEmision)
+            .ToList();
+    }
+
+    private static string BuildWhereClause(
+        string clientCol,
+        string docCol,
+        string? codCliente,
+        string? codClientesCsv,
+        string? numFactura,
+        DateTime? histCutoff)
+    {
+        var sb = new System.Text.StringBuilder();
+        if (!string.IsNullOrWhiteSpace(codCliente))
+            sb.Append($" AND RTRIM(LTRIM({clientCol})) = @cli");
+        if (!string.IsNullOrWhiteSpace(codClientesCsv))
+            sb.Append($" AND RTRIM(LTRIM({clientCol})) IN (SELECT value FROM STRING_SPLIT(@csv, ','))");
+        if (!string.IsNullOrWhiteSpace(numFactura))
+            sb.Append($" AND RTRIM(LTRIM({docCol})) = @num");
+        if (histCutoff.HasValue)
+            sb.Append(" AND h.FechaDoc >= @cutoff");
+        return sb.ToString();
+    }
+
+    private static void AddParam(DbCommand cmd, string name, object value)
+    {
+        var p = cmd.CreateParameter();
+        p.ParameterName = name;
+        p.Value = value;
+        cmd.Parameters.Add(p);
     }
 
     private static Task<bool> ObjectExistsAsync(
-        System.Data.Common.DbConnection conn,
+        DbConnection conn,
         string objectName,
         string? objectType,
         CancellationToken cancellationToken)

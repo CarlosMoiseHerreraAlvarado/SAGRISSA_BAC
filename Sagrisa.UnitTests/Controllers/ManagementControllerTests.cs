@@ -191,7 +191,7 @@ public sealed class ManagementControllerTests
             }
         };
 
-        var result = await controller.Team("lobo", null, CancellationToken.None);
+        var result = await controller.Team("lobo", null, cancellationToken: CancellationToken.None);
         var okResult = Assert.IsType<OkObjectResult>(result);
 
         var json = JsonSerializer.Serialize(okResult.Value);
@@ -205,15 +205,42 @@ public sealed class ManagementControllerTests
     [Fact]
     public async Task Analytics_Director_RetornaMetricasDirector()
     {
+        var pedidoRepo = new Mock<IPedidoRepository>();
+        pedidoRepo.Setup(r => r.ObtenerTodosAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([
+                new Pedido
+                {
+                    NumPedido = "P-100",
+                    CodCliente = "SVC0941",
+                    CodVendedor = "SVLCHIQUILLO",
+                    Pais = "SV",
+                    FechaPedido = DateTime.UtcNow,
+                    TotalPedido = 1250m,
+                    Status = OrderStatus.PendingApproval,
+                    Estatus = "Pendiente",
+                    Detalles = [new PedidoDetalle { CodProducto = "SKU-1", NomProducto = "Producto A", Cantidad = 5, PrecioUnitario = 250m, PrecioTotal = 1250m }]
+                }
+            ]);
+
+        var clienteRepo = new Mock<IClienteRepository>();
+        clienteRepo.Setup(r => r.ObtenerTodosAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new Cliente { CodCliente = "SVC0941", NomCliente = "Cliente Real SV", Clase = "DIRECTO" }]);
+
+        var metaRepo = new Mock<IMetaRepository>();
+        metaRepo.Setup(r => r.ObtenerRendimientoRealAsync(It.IsAny<int>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<IReadOnlyCollection<string>?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RendimientoRealResultado(
+                [new VentaMetaMensual("SV", "USD", "SVLCHIQUILLO", "AGR", DateTime.UtcNow.Year, DateTime.UtcNow.Month, 5000m, 6000m)],
+                []));
+
         var controller = new ManagementController(
-            Mock.Of<IPedidoRepository>(),
+            pedidoRepo.Object,
             Mock.Of<IUsuarioRepository>(),
-            Mock.Of<IClienteRepository>(),
+            clienteRepo.Object,
             Mock.Of<IFacturaRepository>(),
             Mock.Of<ICobroRepository>(),
             Mock.Of<IAprobacionRepository>(),
             Mock.Of<IAuditEventRepository>(),
-            Mock.Of<IMetaRepository>());
+            metaRepo.Object);
 
         controller.ControllerContext = new ControllerContext
         {
@@ -243,8 +270,10 @@ public sealed class ManagementControllerTests
         Assert.True(data.TryGetProperty("budgetByArea", out var budArea));
 
         Assert.Equal(2, regCol.GetArrayLength());
-        Assert.Equal(8, topCli.GetArrayLength());
-        Assert.Equal(5, artCls.GetArrayLength());
+        Assert.Equal(1, topCli.GetArrayLength());
+        Assert.Equal(1, artCls.GetArrayLength());
+        Assert.Equal(1, budCou.GetArrayLength());
+        Assert.Equal(1, budArea.GetArrayLength());
     }
 
     [Fact]
