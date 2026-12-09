@@ -172,21 +172,9 @@ public sealed class SqlServerUsuarioRepository(SagrisaDbContext db) : IUsuarioRe
             await conn.OpenAsync(cancellationToken);
         }
 
-        await using var checkCmd = conn.CreateCommand();
-        checkCmd.CommandText = @"
-SELECT
-    CASE WHEN OBJECT_ID('dbo.UsuariosMovil', 'U') IS NOT NULL THEN 1 ELSE 0 END,
-    CASE WHEN OBJECT_ID('dbo.UsuariosMovil_Nueva', 'U') IS NOT NULL THEN 1 ELSE 0 END;";
-        bool hasNative = false, hasNativeNueva = false;
-        await using (var checkReader = await checkCmd.ExecuteReaderAsync(cancellationToken))
-        {
-            if (await checkReader.ReadAsync(cancellationToken))
-            {
-                hasNative = checkReader.GetInt32(0) == 1;
-                hasNativeNueva = checkReader.GetInt32(1) == 1;
-            }
-        }
+        var hasNative = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.UsuariosMovil", "U", cancellationToken);
         if (!hasNative) return null;
+        var hasNativeNueva = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.UsuariosMovil_Nueva", "U", cancellationToken);
 
         var unionNuevaSql = hasNativeNueva ? @"
     UNION ALL

@@ -12,5 +12,7 @@ namespace Sagrisa.Application.Interfaces.Repositories
         Task<Pedido> CrearAsync(Pedido pedido, CancellationToken cancellationToken = default);
         Task<string> ObtenerSiguienteCorrelativoAsync(string? pais = null, CancellationToken cancellationToken = default);
         Task<bool> ActualizarEstadoAsync(string numero, string estatus, string? numFactura, CancellationToken cancellationToken = default);
+    Task<bool> ActualizarEstadoAsync(string numero, string estatus, string? numFactura, string? pais, CancellationToken cancellationToken = default)
+        => ActualizarEstadoAsync(numero, estatus, numFactura, cancellationToken);
     }
 }

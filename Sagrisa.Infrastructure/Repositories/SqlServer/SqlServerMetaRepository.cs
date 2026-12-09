@@ -8,6 +8,11 @@ namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
 public sealed class SqlServerMetaRepository(SagrisaDbContext db) : IMetaRepository
 {
+    /// <summary>
+    /// Degradación controlada (0 % DDL): dbo.metas_comerciales no existe en el Movil virgen de SAGRISA;
+    /// cuando no existe retorna colección vacía sin error, ya que las metas reales provienen de
+    /// dbo.SAGDetalleVentas, dbo.SAGDetalleVentasGT y dbo.SAGCobrosRegional1 vía ObtenerRendimientoRealAsync.
+    /// </summary>
     public async Task<IReadOnlyCollection<MetaComercial>> ObtenerAsync(
         DateTime periodoInicio,
         DateTime periodoFin,
@@ -180,14 +185,8 @@ GROUP BY RTRIM(ISNULL(Pais, 'GT')), RTRIM(ISNULL(IDVENDOR, '')), [YEAR], NUMMES;
         };
     }
 
-    private static async Task<bool> TableExistsAsync(System.Data.Common.DbConnection connection, string tableName, CancellationToken cancellationToken)
-    {
-        using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT CASE WHEN OBJECT_ID(@TableName) IS NOT NULL THEN 1 ELSE 0 END";
-        AddParam(cmd, "@TableName", tableName);
-        var obj = await cmd.ExecuteScalarAsync(cancellationToken);
-        return obj != null && Convert.ToInt32(obj) == 1;
-    }
+    private static Task<bool> TableExistsAsync(System.Data.Common.DbConnection connection, string tableName, CancellationToken cancellationToken)
+        => SqlObjectMetadataCache.ExistsAsync(connection, tableName, null, cancellationToken);
 
     private static void AddParam(System.Data.Common.DbCommand cmd, string name, object? value)
     {

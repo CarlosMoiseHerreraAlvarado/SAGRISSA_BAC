@@ -152,28 +152,10 @@ WHERE ISNULL(c.INACTIVE, 0) <> 1 AND ISNULL(c.HOLD, 0) <> 1");
         return db.Clientes.FromSqlRaw(sql).AsNoTracking();
     }
 
-    private static async Task<bool> ObjectExistsAsync(
+    private static Task<bool> ObjectExistsAsync(
         System.Data.Common.DbConnection conn,
         string objectName,
         string? objectType,
         CancellationToken cancellationToken)
-    {
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = string.IsNullOrWhiteSpace(objectType)
-            ? "SELECT CASE WHEN OBJECT_ID(@name) IS NOT NULL THEN 1 ELSE 0 END"
-            : "SELECT CASE WHEN OBJECT_ID(@name, @type) IS NOT NULL THEN 1 ELSE 0 END";
-        var pName = cmd.CreateParameter();
-        pName.ParameterName = "@name";
-        pName.Value = objectName;
-        cmd.Parameters.Add(pName);
-        if (!string.IsNullOrWhiteSpace(objectType))
-        {
-            var pType = cmd.CreateParameter();
-            pType.ParameterName = "@type";
-            pType.Value = objectType;
-            cmd.Parameters.Add(pType);
-        }
-        var obj = await cmd.ExecuteScalarAsync(cancellationToken);
-        return obj != null && Convert.ToInt32(obj) == 1;
-    }
+        => SqlObjectMetadataCache.ExistsAsync(conn, objectName, objectType, cancellationToken);
 }

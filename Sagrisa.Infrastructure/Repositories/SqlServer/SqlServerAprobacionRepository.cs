@@ -106,17 +106,8 @@ ORDER BY ISNULL(FechHoraInsert, FechaPedido) DESC;";
         return await metadataStore.DecideApprovalAsync(numTrim, estado, decididoPor, comentario, cancellationToken);
     }
 
-    private static async Task<bool> ObjectExistsAsync(System.Data.Common.DbConnection conn, string objectName, CancellationToken cancellationToken)
-    {
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT CASE WHEN OBJECT_ID(@name) IS NOT NULL THEN 1 ELSE 0 END";
-        var p = cmd.CreateParameter();
-        p.ParameterName = "@name";
-        p.Value = objectName;
-        cmd.Parameters.Add(p);
-        var obj = await cmd.ExecuteScalarAsync(cancellationToken);
-        return obj != null && Convert.ToInt32(obj) == 1;
-    }
+    private static Task<bool> ObjectExistsAsync(System.Data.Common.DbConnection conn, string objectName, CancellationToken cancellationToken)
+        => SqlObjectMetadataCache.ExistsAsync(conn, objectName, null, cancellationToken);
 
     private static Guid CreateDeterministicGuid(string input)
     {

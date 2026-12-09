@@ -234,7 +234,10 @@ END";
         return DateTime.UtcNow.ToString("yyMMddHHmmss");
     }
 
-    public async Task<bool> ActualizarEstadoAsync(string numero, string estatus, string? numFactura, CancellationToken cancellationToken = default)
+    public Task<bool> ActualizarEstadoAsync(string numero, string estatus, string? numFactura, CancellationToken cancellationToken = default)
+        => ActualizarEstadoAsync(numero, estatus, numFactura, null, cancellationToken);
+
+    public async Task<bool> ActualizarEstadoAsync(string numero, string estatus, string? numFactura, string? pais, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(numero)) return false;
         var numTrim = numero.Trim();
@@ -262,8 +265,16 @@ END";
             return false;
 
         var nativeCode = MapToNativeEstatusCode(estatus);
+        var hasPais = !string.IsNullOrWhiteSpace(pais);
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = @"
+        cmd.CommandText = hasPais
+            ? @"
+UPDATE dbo.PedidoEncabezado
+SET estatus = @Estatus,
+    NumFactura = COALESCE(@NumFactura, NumFactura)
+WHERE NumPedido = @NumPedido
+  AND RTRIM(Pais) = @Pais;"
+            : @"
 UPDATE dbo.PedidoEncabezado
 SET estatus = @Estatus,
     NumFactura = COALESCE(@NumFactura, NumFactura)
@@ -271,6 +282,8 @@ WHERE NumPedido = @NumPedido;";
         AddParam(cmd, "@Estatus", nativeCode);
         AddParam(cmd, "@NumFactura", string.IsNullOrWhiteSpace(numFactura) ? DBNull.Value : Trunc(numFactura, 20));
         AddParam(cmd, "@NumPedido", numNumeric);
+        if (hasPais)
+            AddParam(cmd, "@Pais", NormalizarPaisNativo(pais, null, null));
 
         var rows = await cmd.ExecuteNonQueryAsync(cancellationToken);
         return rows > 0;
@@ -599,19 +612,12 @@ WHERE RTRIM(NumPedido) IN ({string.Join(", ", paramNames)});";
         return conn;
     }
 
-    private static async Task<bool> ObjectExistsAsync(
+    private static Task<bool> ObjectExistsAsync(
         System.Data.Common.DbConnection conn,
         string objectName,
         CancellationToken cancellationToken,
         System.Data.Common.DbTransaction? tx = null)
-    {
-        using var cmd = conn.CreateCommand();
-        if (tx is not null) cmd.Transaction = tx;
-        cmd.CommandText = "SELECT CASE WHEN OBJECT_ID(@name) IS NOT NULL THEN 1 ELSE 0 END";
-        AddParam(cmd, "@name", objectName);
-        var obj = await cmd.ExecuteScalarAsync(cancellationToken);
-        return obj != null && Convert.ToInt32(obj) == 1;
-    }
+        => SqlObjectMetadataCache.ExistsAsync(conn, objectName, null, cancellationToken, tx);
 
     private static OrderStatus MapOrderStatus(string? estatus) => (estatus ?? string.Empty).Trim().ToLowerInvariant() switch
     {

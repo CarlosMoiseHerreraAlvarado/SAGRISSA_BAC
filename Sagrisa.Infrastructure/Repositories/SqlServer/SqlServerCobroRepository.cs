@@ -481,17 +481,11 @@ ORDER BY c.Fecha DESC, c.Correlativo DESC;";
         return conn;
     }
 
-    private static async Task<bool> ObjectExistsAsync(
+    private static Task<bool> ObjectExistsAsync(
         System.Data.Common.DbConnection conn,
         string objectName,
         CancellationToken cancellationToken)
-    {
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT CASE WHEN OBJECT_ID(@name) IS NOT NULL THEN 1 ELSE 0 END";
-        AddParam(cmd, "@name", objectName);
-        var obj = await cmd.ExecuteScalarAsync(cancellationToken);
-        return obj != null && Convert.ToInt32(obj) == 1;
-    }
+        => SqlObjectMetadataCache.ExistsAsync(conn, objectName, null, cancellationToken);
 
     private static PaymentStatus MapNativePaymentStatus(string? estado) => (estado ?? string.Empty).Trim().ToUpperInvariant() switch
     {

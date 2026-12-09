@@ -41,6 +41,8 @@ if (!builder.Environment.IsDevelopment())
         throw new InvalidOperationException("La API no puede usar Database:Provider=InMemory fuera de Development.");
     if (!string.Equals(databaseProvider, "SqlServer", StringComparison.OrdinalIgnoreCase))
         throw new InvalidOperationException("Staging y Producción requieren Database:Provider=SqlServer.");
+    if (string.IsNullOrWhiteSpace(builder.Configuration["PwaStorage:ConnectionString"]))
+        throw new InvalidOperationException("PwaStorage:ConnectionString es obligatorio fuera de Development (Azure Table Storage o Azurite) para garantizar idempotencia distribuida y metadatos PWA.");
 }
 var key = Encoding.UTF8.GetBytes(jwtSettings.SecretKey);
 

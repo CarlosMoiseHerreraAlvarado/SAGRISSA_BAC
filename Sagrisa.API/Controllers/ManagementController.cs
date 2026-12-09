@@ -853,7 +853,7 @@ public sealed class ManagementController(
             if (approval is not null && approval.Estado is not ("pending" or "pendiente"))
                 return Conflict(new { success = false, message = "La solicitud ya fue decidida." });
 
-            await pedidoRepository.ActualizarEstadoAsync(pedido.NumPedido, status, null, cancellationToken);
+            await pedidoRepository.ActualizarEstadoAsync(pedido.NumPedido, status, null, pedido.Pais, cancellationToken);
 
             if (approval is not null) 
             {
@@ -862,7 +862,7 @@ public sealed class ManagementController(
         }
         catch (Exception)
         {
-            await pedidoRepository.ActualizarEstadoAsync(pedido.NumPedido, status, null, cancellationToken);
+            await pedidoRepository.ActualizarEstadoAsync(pedido.NumPedido, status, null, pedido.Pais, cancellationToken);
         }
 
         try
