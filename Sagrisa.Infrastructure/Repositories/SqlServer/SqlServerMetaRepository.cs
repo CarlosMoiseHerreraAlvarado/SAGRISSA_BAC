@@ -1,12 +1,16 @@
 ﻿using System.Data;
+using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Entities;
 using Sagrisa.Infrastructure.Persistence;
 
 namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
-public sealed class SqlServerMetaRepository(SagrisaDbContext db) : IMetaRepository
+public sealed class SqlServerMetaRepository(
+    SagrisaDbContext db,
+    ILogger<SqlServerMetaRepository>? logger = null) : IMetaRepository
 {
     /// <summary>
     /// Degradación controlada (0 % DDL): dbo.metas_comerciales no existe en el Movil virgen de SAGRISA;
@@ -129,12 +133,14 @@ GROUP BY RTRIM(ISNULL(Vendedor, '')), RTRIM(ISNULL(DIVISION, '')), ANO, MES;";
             }
         }
 
-        // 3. Cobros Regionales: dbo.SAGCobrosRegional1
+        // 3. Cobros Regionales: dbo.SAGCobrosRegional1 (degradación controlada si la vista tiene referencias externas rotas)
         if (await TableExistsAsync(connection, "dbo.SAGCobrosRegional1", cancellationToken))
         {
-            var sellerClause = singleSeller is not null ? " AND RTRIM(IDVENDOR) = @SingleSeller" : string.Empty;
-            using var cmd = connection.CreateCommand();
-            cmd.CommandText = $@"
+            try
+            {
+                var sellerClause = singleSeller is not null ? " AND RTRIM(IDVENDOR) = @SingleSeller" : string.Empty;
+                using var cmd = connection.CreateCommand();
+                cmd.CommandText = $@"
 SELECT RTRIM(ISNULL(Pais, 'GT')) AS Pais,
        RTRIM(ISNULL(IDVENDOR, '')) AS CodVendedor,
        [YEAR] AS Ano,
@@ -144,26 +150,31 @@ SELECT RTRIM(ISNULL(Pais, 'GT')) AS Pais,
 FROM dbo.SAGCobrosRegional1
 WHERE [YEAR] = @Ano AND NUMMES BETWEEN @MesInicio AND @MesFin{sellerClause}
 GROUP BY RTRIM(ISNULL(Pais, 'GT')), RTRIM(ISNULL(IDVENDOR, '')), [YEAR], NUMMES;";
-            AddParam(cmd, "@Ano", ano);
-            AddParam(cmd, "@MesInicio", mesInicio);
-            AddParam(cmd, "@MesFin", mesFin);
-            if (singleSeller is not null) AddParam(cmd, "@SingleSeller", singleSeller);
+                AddParam(cmd, "@Ano", ano);
+                AddParam(cmd, "@MesInicio", mesInicio);
+                AddParam(cmd, "@MesFin", mesFin);
+                if (singleSeller is not null) AddParam(cmd, "@SingleSeller", singleSeller);
 
-            using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
+                using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    var pais = reader.GetString(0).Trim().ToUpperInvariant();
+                    var seller = reader.GetString(1).Trim();
+                    if (filterSet is not null && !filterSet.Contains(seller)) continue;
+                    var moneda = pais.StartsWith("GT") ? "GTQ" : "USD";
+                    cobros.Add(new CobroMetaMensual(
+                        pais.StartsWith("GT") ? "GT" : "SV",
+                        moneda,
+                        seller,
+                        Convert.ToInt32(reader.GetValue(2)),
+                        Convert.ToInt32(reader.GetValue(3)),
+                        Convert.ToDecimal(reader.GetValue(4)),
+                        Convert.ToDecimal(reader.GetValue(5))));
+                }
+            }
+            catch (DbException ex)
             {
-                var pais = reader.GetString(0).Trim().ToUpperInvariant();
-                var seller = reader.GetString(1).Trim();
-                if (filterSet is not null && !filterSet.Contains(seller)) continue;
-                var moneda = pais.StartsWith("GT") ? "GTQ" : "USD";
-                cobros.Add(new CobroMetaMensual(
-                    pais.StartsWith("GT") ? "GT" : "SV",
-                    moneda,
-                    seller,
-                    Convert.ToInt32(reader.GetValue(2)),
-                    Convert.ToInt32(reader.GetValue(3)),
-                    Convert.ToDecimal(reader.GetValue(4)),
-                    Convert.ToDecimal(reader.GetValue(5))));
+                logger?.LogWarning(ex, "dbo.SAGCobrosRegional1 no pudo consultarse por dependencias rotas; se continúa sin metas de cobro regionales.");
             }
         }
 
