@@ -16,6 +16,7 @@ namespace Sagrisa.Domain.Entities
         public decimal Precio { get; set; }
         public int Stock { get; set; } = 0;
         public string Bodega { get; set; } = "Bodega Central";
+        public string? Pais { get; set; }
         public bool Activo { get; set; } = true;
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     }

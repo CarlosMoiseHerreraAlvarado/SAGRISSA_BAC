@@ -17,6 +17,7 @@ namespace Sagrisa.Application.DTOs.Productos
         public decimal Precio { get; set; }
         public int Stock { get; set; }
         public string Bodega { get; set; } = "Bodega Central";
+        public string? Pais { get; set; }
         public bool Activo { get; set; }
     }
 }

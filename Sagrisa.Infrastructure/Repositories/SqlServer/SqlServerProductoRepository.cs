@@ -9,15 +9,54 @@ namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
 public sealed class SqlServerProductoRepository(SagrisaDbContext db) : IProductoRepository
 {
+    private static readonly TimeSpan NativeCatalogCacheTtl = TimeSpan.FromMinutes(2);
+    private static readonly SemaphoreSlim NativeCatalogLock = new(1, 1);
+    private static (string ScopeKey, DateTime ExpiresAtUtc, IReadOnlyList<Producto> Items)? _nativeCatalogCache;
+
     public async Task<IReadOnlyCollection<Producto>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
     {
-        var query = await ObtenerQueryAsync(cancellationToken);
-        return await query.OrderBy(x => x.Nombre).ToListAsync(cancellationToken);
+        var native = await TryGetNativeCatalogAsync(cancellationToken);
+        if (native is not null)
+            return native;
+
+        return await db.Productos.AsNoTracking().OrderBy(x => x.Nombre).ToListAsync(cancellationToken);
     }
 
     public async Task<PagedResult<Producto>> ObtenerPaginadoAsync(int pageNumber, int pageSize, string? familia, bool? soloActivos, string? query, CancellationToken cancellationToken = default)
     {
-        var source = await ObtenerQueryAsync(cancellationToken);
+        var native = await TryGetNativeCatalogAsync(cancellationToken);
+        if (native is not null)
+        {
+            IEnumerable<Producto> filtered = native;
+            if (!string.IsNullOrWhiteSpace(familia) && !string.Equals(familia, "Todos", StringComparison.OrdinalIgnoreCase))
+            {
+                var fam = familia.Trim();
+                filtered = filtered.Where(x => MatchesFamily(x, fam));
+            }
+            if (soloActivos == true)
+                filtered = filtered.Where(x => x.Activo);
+
+            if (!string.IsNullOrWhiteSpace(query))
+            {
+                var value = query.Trim();
+                filtered = filtered.Where(x =>
+                    x.Nombre.Contains(value, StringComparison.OrdinalIgnoreCase) ||
+                    x.Codigo.Contains(value, StringComparison.OrdinalIgnoreCase) ||
+                    (x.Descripcion?.Contains(value, StringComparison.OrdinalIgnoreCase) ?? false));
+            }
+
+            var matched = filtered.ToList();
+            var pageItems = matched.Skip((pageNumber - 1) * pageSize).Take(pageSize).ToList();
+            return new PagedResult<Producto>
+            {
+                Items = pageItems,
+                PageNumber = pageNumber,
+                PageSize = pageSize,
+                TotalCount = matched.Count
+            };
+        }
+
+        var source = db.Productos.AsNoTracking();
         if (!string.IsNullOrWhiteSpace(familia) && !string.Equals(familia, "Todos", StringComparison.OrdinalIgnoreCase))
         {
             var fam = familia.Trim();
@@ -60,14 +99,21 @@ public sealed class SqlServerProductoRepository(SagrisaDbContext db) : IProducto
 
     public async Task<Producto?> ObtenerPorCodigoAsync(string codigo, CancellationToken cancellationToken = default)
     {
-        var source = await ObtenerQueryAsync(cancellationToken);
-        return await source.FirstOrDefaultAsync(x => x.Codigo == codigo.Trim(), cancellationToken);
+        var code = codigo.Trim();
+        var native = await TryGetNativeCatalogAsync(cancellationToken);
+        if (native is not null)
+            return native.FirstOrDefault(x => string.Equals(x.Codigo, code, StringComparison.OrdinalIgnoreCase));
+
+        return await db.Productos.AsNoTracking().FirstOrDefaultAsync(x => x.Codigo == code, cancellationToken);
     }
 
     public async Task<Producto?> ObtenerPorIdAsync(Guid id, CancellationToken cancellationToken = default)
     {
-        var source = await ObtenerQueryAsync(cancellationToken);
-        return await source.FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
+        var native = await TryGetNativeCatalogAsync(cancellationToken);
+        if (native is not null)
+            return native.FirstOrDefault(x => x.Id == id);
+
+        return await db.Productos.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
     }
 
     public async Task<Producto> CrearAsync(Producto producto, CancellationToken cancellationToken = default)
@@ -76,6 +122,7 @@ public sealed class SqlServerProductoRepository(SagrisaDbContext db) : IProducto
         producto.CreatedAt = DateTime.UtcNow;
         db.Productos.Add(producto);
         await db.SaveChangesAsync(cancellationToken);
+        _nativeCatalogCache = null;
         return producto;
     }
 
@@ -85,62 +132,113 @@ public sealed class SqlServerProductoRepository(SagrisaDbContext db) : IProducto
         if (current is null) return null;
         current.Nombre = producto.Nombre; current.Descripcion = producto.Descripcion; current.Familia = producto.Familia;
         current.Presentacion = producto.Presentacion; current.Precio = producto.Precio; current.Stock = producto.Stock;
-        current.Bodega = producto.Bodega; current.Division = producto.Division; current.Activo = producto.Activo; current.Clase = producto.Clase; current.FechaVencimiento = producto.FechaVencimiento; current.Lote = producto.Lote;
+        current.Bodega = producto.Bodega; current.Division = producto.Division; current.Activo = producto.Activo; current.Clase = producto.Clase; current.FechaVencimiento = producto.FechaVencimiento; current.Lote = producto.Lote; current.Pais = producto.Pais;
         await db.SaveChangesAsync(cancellationToken);
+        _nativeCatalogCache = null;
         return current;
     }
 
-    private async Task<IQueryable<Producto>> ObtenerQueryAsync(CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<Producto>?> TryGetNativeCatalogAsync(CancellationToken cancellationToken)
     {
         if (!db.Database.IsSqlServer())
-            return db.Productos.AsNoTracking();
+            return null;
 
         var conn = db.Database.GetDbConnection();
         if (conn.State != ConnectionState.Open)
             await conn.OpenAsync(cancellationToken);
 
-        var sources = new List<(string ExistTable, string? LoteTable)>(2);
+        var scopeKey = $"{conn.DataSource}|{conn.Database}";
+        var now = DateTime.UtcNow;
+        var cached = _nativeCatalogCache;
+        if (cached is not null && cached.Value.ScopeKey == scopeKey && cached.Value.ExpiresAtUtc > now)
+            return cached.Value.Items;
+
+        await NativeCatalogLock.WaitAsync(cancellationToken);
+        try
+        {
+            now = DateTime.UtcNow;
+            cached = _nativeCatalogCache;
+            if (cached is not null && cached.Value.ScopeKey == scopeKey && cached.Value.ExpiresAtUtc > now)
+                return cached.Value.Items;
+
+            var sources = await ResolveCatalogSourcesAsync(conn, cancellationToken);
+            if (sources.Count == 0)
+                return null;
+
+            var sql = string.Join(
+                "\nUNION ALL\n",
+                sources.Select(s => BuildProductSelectSql(s.ExistTable, s.LoteTable, s.PaisCode)));
+
+            // 1 sola consulta ordenada al servidor SQL para servir todas las páginas (1000 c/u) y búsquedas sin repetir COUNT(*) + OFFSET.
+            var items = await db.Productos.FromSqlRaw(sql)
+                .AsNoTracking()
+                .OrderBy(x => x.Nombre)
+                .ToListAsync(cancellationToken);
+
+            _nativeCatalogCache = (scopeKey, DateTime.UtcNow.Add(NativeCatalogCacheTtl), items);
+            return items;
+        }
+        finally
+        {
+            NativeCatalogLock.Release();
+        }
+    }
+
+    private static async Task<List<(string ExistTable, string? LoteTable, string? PaisCode)>> ResolveCatalogSourcesAsync(
+        System.Data.Common.DbConnection conn,
+        CancellationToken cancellationToken)
+    {
+        var sources = new List<(string ExistTable, string? LoteTable, string? PaisCode)>(2);
         if (await ObjectExistsAsync(conn, "dbo.SAGMovilExistencias", cancellationToken))
         {
             var lote = await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasLote", cancellationToken)
                 ? "dbo.SAGMovilExistenciasLote"
                 : null;
-            sources.Add(("dbo.SAGMovilExistencias", lote));
+            sources.Add(("dbo.SAGMovilExistencias", lote, null));
+            return sources;
         }
-        else
+
+        if (await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasSV", cancellationToken))
         {
-            if (await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasSV", cancellationToken))
-            {
-                var loteSv = await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasLoteSV", cancellationToken)
-                    ? "dbo.SAGMovilExistenciasLoteSV"
-                    : null;
-                sources.Add(("dbo.SAGMovilExistenciasSV", loteSv));
-            }
-            if (await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasGT", cancellationToken))
-            {
-                var loteGt = await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasLoteGT", cancellationToken)
-                    ? "dbo.SAGMovilExistenciasLoteGT"
-                    : null;
-                sources.Add(("dbo.SAGMovilExistenciasGT", loteGt));
-            }
+            var loteSv = await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasLoteSV", cancellationToken)
+                ? "dbo.SAGMovilExistenciasLoteSV"
+                : null;
+            sources.Add(("dbo.SAGMovilExistenciasSV", loteSv, "SV"));
         }
 
-        if (sources.Count == 0)
-            return db.Productos.AsNoTracking();
+        if (await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasGT", cancellationToken))
+        {
+            var loteGt = await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasLoteGT", cancellationToken)
+                ? "dbo.SAGMovilExistenciasLoteGT"
+                : null;
+            sources.Add(("dbo.SAGMovilExistenciasGT", loteGt, "GT"));
+        }
 
-        var sql = string.Join(
-            "\nUNION ALL\n",
-            sources.Select(s => BuildProductSelectSql(s.ExistTable, s.LoteTable)));
-
-        return db.Productos.FromSqlRaw(sql).AsNoTracking();
+        return sources;
     }
 
-    private static string BuildProductSelectSql(string existTable, string? loteTable)
+    private static bool MatchesFamily(Producto x, string fam) =>
+        string.Equals(x.Familia, fam, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(x.Division, fam, StringComparison.OrdinalIgnoreCase) ||
+        (fam.StartsWith("Agri", StringComparison.OrdinalIgnoreCase) && (x.Familia.Contains("Agri", StringComparison.OrdinalIgnoreCase) || string.Equals(x.Division, "A", StringComparison.OrdinalIgnoreCase))) ||
+        (fam.StartsWith("Vet", StringComparison.OrdinalIgnoreCase) && (x.Familia.Contains("Vet", StringComparison.OrdinalIgnoreCase) || string.Equals(x.Division, "V", StringComparison.OrdinalIgnoreCase))) ||
+        (fam.StartsWith("Ind", StringComparison.OrdinalIgnoreCase) && (x.Familia.Contains("Ind", StringComparison.OrdinalIgnoreCase) || string.Equals(x.Division, "I", StringComparison.OrdinalIgnoreCase))) ||
+        (fam.StartsWith("Proy", StringComparison.OrdinalIgnoreCase) && (x.Familia.Contains("Proy", StringComparison.OrdinalIgnoreCase) || string.Equals(x.Division, "P", StringComparison.OrdinalIgnoreCase))) ||
+        (fam.StartsWith("Tall", StringComparison.OrdinalIgnoreCase) && (x.Familia.Contains("Tall", StringComparison.OrdinalIgnoreCase) || string.Equals(x.Division, "T", StringComparison.OrdinalIgnoreCase)));
+
+    private static string BuildProductSelectSql(string existTable, string? loteTable, string? paisCode)
     {
+        var paisSql = string.IsNullOrWhiteSpace(paisCode)
+            ? "CONVERT(nvarchar(10), NULL)"
+            : $"N'{paisCode}'";
+        var hashInputExpr = string.IsNullOrWhiteSpace(paisCode)
+            ? "RTRIM(LTRIM(e.CodProducto)) + '_' + RTRIM(LTRIM(ISNULL(e.Bodega, 'CENTRAL')))"
+            : $"'{paisCode}_' + RTRIM(LTRIM(e.CodProducto)) + '_' + RTRIM(LTRIM(ISNULL(e.Bodega, 'CENTRAL')))";
+
         return !string.IsNullOrWhiteSpace(loteTable)
             ? $@"
 SELECT
-    CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(e.CodProducto)) + '_' + RTRIM(LTRIM(ISNULL(e.Bodega, 'CENTRAL'))))) AS id,
+    CONVERT(uniqueidentifier, HASHBYTES('MD5', {hashInputExpr})) AS id,
     RTRIM(LTRIM(e.CodProducto))                                                 AS codigo,
     RTRIM(LTRIM(ISNULL(e.NomProducto, '')))                                     AS nombre,
     RTRIM(LTRIM(ISNULL(e.NomProducto, '')))                                     AS descripcion,
@@ -160,21 +258,22 @@ SELECT
     CONVERT(decimal(18,2), ISNULL(e.Pbase, 0))                                  AS precio,
     CONVERT(int, ISNULL(e.Existencia, 0))                                       AS stock,
     ISNULL(RTRIM(LTRIM(e.Bodega)), N'Bodega Central')                           AS bodega,
+    {paisSql}                                                                   AS pais,
     CONVERT(bit, 1)                                                             AS activo,
     SYSUTCDATETIME()                                                            AS created_at
 FROM {existTable} e
 OUTER APPLY (
     SELECT TOP 1 LOTNUMBR, FechaVto
     FROM {loteTable} l
-    WHERE RTRIM(LTRIM(l.CodProducto)) = RTRIM(LTRIM(e.CodProducto))
-      AND RTRIM(LTRIM(l.Bodega)) = RTRIM(LTRIM(e.Bodega))
+    WHERE l.CodProducto = e.CodProducto
+      AND l.Bodega = e.Bodega
       AND l.LOTNUMBR IS NOT NULL
-      AND RTRIM(LTRIM(l.LOTNUMBR)) <> ''
+      AND l.LOTNUMBR <> ''
     ORDER BY l.FechaVto DESC, l.SaldoLote DESC
 ) l"
             : $@"
 SELECT
-    CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(e.CodProducto)) + '_' + RTRIM(LTRIM(ISNULL(e.Bodega, 'CENTRAL'))))) AS id,
+    CONVERT(uniqueidentifier, HASHBYTES('MD5', {hashInputExpr})) AS id,
     RTRIM(LTRIM(e.CodProducto))                                                 AS codigo,
     RTRIM(LTRIM(ISNULL(e.NomProducto, '')))                                     AS nombre,
     RTRIM(LTRIM(ISNULL(e.NomProducto, '')))                                     AS descripcion,
@@ -194,6 +293,7 @@ SELECT
     CONVERT(decimal(18,2), ISNULL(e.Pbase, 0))                                  AS precio,
     CONVERT(int, ISNULL(e.Existencia, 0))                                       AS stock,
     ISNULL(RTRIM(LTRIM(e.Bodega)), N'Bodega Central')                           AS bodega,
+    {paisSql}                                                                   AS pais,
     CONVERT(bit, 1)                                                             AS activo,
     SYSUTCDATETIME()                                                            AS created_at
 FROM {existTable} e";

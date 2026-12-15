@@ -116,6 +116,7 @@ namespace Sagrisa.Application.Services
             Precio = p.Precio,
             Stock = p.Stock,
             Bodega = p.Bodega,
+            Pais = p.Pais,
             Activo = p.Activo
         };
     }

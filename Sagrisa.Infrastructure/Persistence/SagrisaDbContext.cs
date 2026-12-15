@@ -112,6 +112,7 @@ public sealed class SagrisaDbContext : DbContext
         entity.Property(x => x.Precio).HasColumnName("precio").HasPrecision(18, 2);
         entity.Property(x => x.Stock).HasColumnName("stock");
         entity.Property(x => x.Bodega).HasColumnName("bodega").IsRequired();
+        entity.Property(x => x.Pais).HasColumnName("pais");
         entity.Property(x => x.Activo).HasColumnName("activo");
         entity.Property(x => x.CreatedAt).HasColumnName("created_at");
         entity.Ignore(x => x.Sku);
