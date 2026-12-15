@@ -269,6 +269,16 @@ public sealed class SqlServerCobroRepository(
                         await metadataStore.UpdateIdempotencyReferenceAsync(IdemCategory, linea.CobroItem.CobroId, correlativo, cancellationToken);
                 }
 
+                var primaryLineRef = FirstNonEmptyRef(command.Lineas);
+                await metadataStore.SaveCobroMetadataAsync(
+                    new CobroMetadataRecord(
+                        correlativo,
+                        command.ComprobanteRutaPrincipal,
+                        command.FirmaDataUrlPrincipal,
+                        primaryLineRef,
+                        DateTime.UtcNow),
+                    cancellationToken);
+
                 var created = BuildCobrosFromCommand(command, correlativo, DateTime.UtcNow);
                 return new CalenReciboResult(correlativo, false, created);
             });
@@ -381,7 +391,7 @@ SELECT @cobroRows;";
         return created;
     }
 
-    private static async Task<List<Cobro>> LoadNativeCobrosAsync(
+    private async Task<List<Cobro>> LoadNativeCobrosAsync(
         System.Data.Common.DbConnection conn,
         string? codCliente,
         string? codVendedor,
@@ -389,8 +399,8 @@ SELECT @cobroRows;";
         int? top,
         CancellationToken cancellationToken)
     {
-        var hasFacturas = await ObjectExistsAsync(conn, "dbo.CalenReportFacturas", cancellationToken);
-        var hasEvidencia = await ObjectExistsAsync(conn, "dbo.CalenlEvidenciaCobrosFactura", cancellationToken)
+        var hasFacturas = await CanSelectAsync(conn, "dbo.CalenReportFacturas", cancellationToken);
+        var hasEvidencia = await CanSelectAsync(conn, "dbo.CalenlEvidenciaCobrosFactura", cancellationToken)
             && await ColumnExistsAsync(conn, "dbo.CalenlEvidenciaCobrosFactura", "RutaEvidencia", cancellationToken);
         var filters = new List<string>();
         using var cmd = conn.CreateCommand();
@@ -451,7 +461,8 @@ SELECT {topClause}
         WHEN DATALENGTH(c.Firma) > 0 THEN 'firmado-cliente'
         WHEN DATALENGTH(c.FirmaVendedor) > 0 THEN 'firmado-vendedor'
         ELSE ''
-    END AS FirmaFlag
+    END AS FirmaFlag,
+    ISNULL(f.NTarjeta, 0) AS NTarjeta
 FROM dbo.CalenReportCobros c
 LEFT JOIN dbo.CalenReportFacturas f ON RTRIM(f.Correlativo) = RTRIM(c.Correlativo){eviApply}{where}
 ORDER BY c.Fecha DESC, c.Correlativo DESC;"
@@ -474,54 +485,87 @@ SELECT {topClause}
         WHEN DATALENGTH(c.Firma) > 0 THEN 'firmado-cliente'
         WHEN DATALENGTH(c.FirmaVendedor) > 0 THEN 'firmado-vendedor'
         ELSE ''
-    END AS FirmaFlag
+    END AS FirmaFlag,
+    CONVERT(int, 0) AS NTarjeta
 FROM dbo.CalenReportCobros c{eviApply}{where}
 ORDER BY c.Fecha DESC, c.Correlativo DESC;";
 
         var list = new List<Cobro>();
-        using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
+        using (var reader = await cmd.ExecuteReaderAsync(cancellationToken))
         {
-            var corr = reader.GetString(0);
-            var cli = reader.GetString(1);
-            var vend = reader.GetString(2);
-            var fecha = reader.IsDBNull(3) ? DateTime.UtcNow : reader.GetDateTime(3);
-            var totalHeader = decimal.TryParse(reader.GetString(4), NumberStyles.Any, CultureInfo.InvariantCulture, out var th) ? th : 0m;
-            var estadoRaw = reader.GetString(5);
-            var obs = reader.GetString(6);
-            var numFactura = reader.GetString(7);
-            var abono = reader.IsDBNull(8) ? 0m : Convert.ToDecimal(reader.GetValue(8));
-            var ident = reader.GetString(9);
-            var tipoRaw = reader.IsDBNull(10) ? string.Empty : reader.GetString(10);
-            var nCheque = reader.IsDBNull(11) ? 0 : Convert.ToInt32(reader.GetValue(11));
-            var rutaEvi = reader.IsDBNull(12) ? null : reader.GetString(12);
-            var firmaFlag = reader.IsDBNull(13) ? null : reader.GetString(13);
-
-            var monto = abono > 0 ? abono : totalHeader;
-            var facturaId = !string.IsNullOrWhiteSpace(numFactura)
-                ? CreateDeterministicGuid($"{numFactura}_{cli}")
-                : Guid.Empty;
-            var refParts = new List<string>(3) { corr };
-            if (!string.IsNullOrWhiteSpace(ident)) refParts.Add(ident);
-            if (nCheque > 0) refParts.Add(nCheque.ToString(CultureInfo.InvariantCulture));
-            var referencia = string.Join("|", refParts);
-
-            list.Add(new Cobro
+            while (await reader.ReadAsync(cancellationToken))
             {
-                Id = CreateDeterministicGuid($"sagrisa-cobro:{corr}:{ident}:{numFactura}"),
-                FacturaId = facturaId,
-                NumFactura = numFactura,
-                CodCliente = cli,
-                CodVendedor = vend,
-                Monto = monto,
-                MetodoPago = MapNativePaymentMethod(tipoRaw),
-                Referencia = referencia,
-                ComprobanteUrl = string.IsNullOrWhiteSpace(rutaEvi) ? null : rutaEvi,
-                FirmaUrl = string.IsNullOrWhiteSpace(firmaFlag) ? null : firmaFlag,
-                Status = MapNativePaymentStatus(estadoRaw),
-                Notas = obs,
-                CreatedAt = fecha
-            });
+                var corr = reader.GetString(0);
+                var cli = reader.GetString(1);
+                var vend = reader.GetString(2);
+                var fecha = reader.IsDBNull(3) ? DateTime.UtcNow : reader.GetDateTime(3);
+                var totalHeader = decimal.TryParse(reader.GetString(4), NumberStyles.Any, CultureInfo.InvariantCulture, out var th) ? th : 0m;
+                var estadoRaw = reader.GetString(5);
+                var obs = reader.GetString(6);
+                var numFactura = reader.GetString(7);
+                var abono = reader.IsDBNull(8) ? 0m : Convert.ToDecimal(reader.GetValue(8));
+                var ident = reader.GetString(9);
+                var tipoRaw = reader.IsDBNull(10) ? string.Empty : reader.GetString(10);
+                var nCheque = reader.IsDBNull(11) ? 0 : Convert.ToInt32(reader.GetValue(11));
+                var rutaEvi = reader.IsDBNull(12) ? null : reader.GetString(12);
+                var firmaFlag = reader.IsDBNull(13) ? null : reader.GetString(13);
+                var nTarjeta = reader.IsDBNull(14) ? 0 : Convert.ToInt32(reader.GetValue(14));
+
+                var monto = abono > 0 ? abono : totalHeader;
+                var facturaId = !string.IsNullOrWhiteSpace(numFactura)
+                    ? CreateDeterministicGuid($"{numFactura}_{cli}")
+                    : Guid.Empty;
+                var refParts = new List<string>(3) { corr };
+                if (!string.IsNullOrWhiteSpace(ident)) refParts.Add(ident);
+                if (nCheque > 0) refParts.Add(nCheque.ToString(CultureInfo.InvariantCulture));
+                else if (nTarjeta > 0) refParts.Add(nTarjeta.ToString(CultureInfo.InvariantCulture));
+                var referencia = string.Join("|", refParts);
+
+                list.Add(new Cobro
+                {
+                    Id = CreateDeterministicGuid($"sagrisa-cobro:{corr}:{ident}:{numFactura}"),
+                    FacturaId = facturaId,
+                    NumFactura = numFactura,
+                    CodCliente = cli,
+                    CodVendedor = vend,
+                    Monto = monto,
+                    MetodoPago = MapNativePaymentMethod(tipoRaw),
+                    Referencia = referencia,
+                    ComprobanteUrl = string.IsNullOrWhiteSpace(rutaEvi) ? null : rutaEvi,
+                    FirmaUrl = string.IsNullOrWhiteSpace(firmaFlag) ? null : firmaFlag,
+                    Status = MapNativePaymentStatus(estadoRaw),
+                    Notas = obs,
+                    CreatedAt = fecha
+                });
+            }
+        }
+
+        if (list.Count > 0)
+        {
+            var corrs = list.Select(x => ExtractCorrelativo(x.Referencia))
+                .Where(c => !string.IsNullOrWhiteSpace(c))
+                .Select(c => c!)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (corrs.Count > 0)
+            {
+                var metaMap = await metadataStore.GetCobroMetadataMapAsync(corrs, cancellationToken);
+                foreach (var c in list)
+                {
+                    var corr = ExtractCorrelativo(c.Referencia);
+                    if (corr is null || !metaMap.TryGetValue(corr, out var meta)) continue;
+                    if (string.IsNullOrWhiteSpace(c.ComprobanteUrl) && !string.IsNullOrWhiteSpace(meta.ComprobanteUrl))
+                        c.ComprobanteUrl = meta.ComprobanteUrl;
+                    if (string.IsNullOrWhiteSpace(c.FirmaUrl) && !string.IsNullOrWhiteSpace(meta.FirmaUrl))
+                        c.FirmaUrl = meta.FirmaUrl;
+                    if (!string.IsNullOrWhiteSpace(meta.ReferenciaDetalle) &&
+                        c.Referencia is not null &&
+                        !c.Referencia.Contains(meta.ReferenciaDetalle, StringComparison.OrdinalIgnoreCase))
+                    {
+                        c.Referencia = $"{c.Referencia}|{meta.ReferenciaDetalle}";
+                    }
+                }
+            }
         }
 
         return list;
@@ -539,7 +583,13 @@ ORDER BY c.Fecha DESC, c.Correlativo DESC;";
         System.Data.Common.DbConnection conn,
         string objectName,
         CancellationToken cancellationToken)
-        => SqlObjectMetadataCache.ExistsAsync(conn, objectName, null, cancellationToken);
+        => SqlObjectMetadataCache.CanSelectAsync(conn, objectName, cancellationToken);
+
+    private static Task<bool> CanSelectAsync(
+        System.Data.Common.DbConnection conn,
+        string objectName,
+        CancellationToken cancellationToken)
+        => SqlObjectMetadataCache.CanSelectAsync(conn, objectName, cancellationToken);
 
     private static Task<bool> ColumnExistsAsync(
         System.Data.Common.DbConnection conn,
@@ -690,12 +740,15 @@ BEGIN
     )
     VALUES (
         @Correlativo, @Factura, @CodigoCliente, @SaldoI, @MontoAbono, @SaldoFactura,
-        @Banco, 'Pendiente', @Tipo, NULL, @NCheque, NULL, @Identificador, 0
+        @Banco, 'Pendiente', @Tipo, NULL, @NCheque, NULL, @Identificador, @NTarjeta
     );
 END";
-            var nCheque = linea.CobroItem.MetodoPago == PaymentMethod.Cheque
-                ? TryExtractNumericRef(linea.CobroItem.Referencia)
+            var isCard = string.Equals(linea.TipoPagoNombre, "Tarjeta", StringComparison.OrdinalIgnoreCase);
+            var numericRef = TryExtractNumericRef(linea.CobroItem.Referencia);
+            var nCheque = !isCard && linea.CobroItem.MetodoPago is PaymentMethod.Cheque or PaymentMethod.Transferencia
+                ? numericRef
                 : 0;
+            var nTarjeta = isCard ? numericRef : 0;
             AddParam(cmdFac, "@Correlativo", Truncate(correlativo, 50));
             AddParam(cmdFac, "@Factura", Truncate(linea.NumFactura, 100));
             AddParam(cmdFac, "@CodigoCliente", Truncate(command.CodCliente, 50));
@@ -706,6 +759,7 @@ END";
             AddParam(cmdFac, "@Tipo", Truncate(linea.TipoPagoNombre, 50));
             AddParam(cmdFac, "@NCheque", nCheque);
             AddParam(cmdFac, "@Identificador", Truncate(linea.Identificador, 100));
+            AddParam(cmdFac, "@NTarjeta", nTarjeta);
             await cmdFac.ExecuteNonQueryAsync(cancellationToken);
         }
 
@@ -774,6 +828,12 @@ VALUES (@Correlativo, @IdentificadorPago);";
         if (digits.Length > 9) digits = digits[^9..];
         return int.TryParse(digits, NumberStyles.Integer, CultureInfo.InvariantCulture, out var num) ? num : 0;
     }
+
+    private static string? FirstNonEmptyRef(IReadOnlyList<CalenFacturaLineaCommand> lineas)
+        => lineas
+            .Select(l => l.CobroItem.Referencia)
+            .FirstOrDefault(r => !string.IsNullOrWhiteSpace(r))
+            ?.Trim();
 
     private static string? ExtractCorrelativo(string? referencia)
     {

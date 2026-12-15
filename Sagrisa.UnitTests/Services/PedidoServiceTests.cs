@@ -483,5 +483,32 @@ namespace Sagrisa.UnitTests.Services
             Assert.Equal("117710", result.Data!.Encabezado.NumPedido);
             Assert.Equal("Procesado", result.Data.Encabezado.Estatus);
         }
+
+        [Fact]
+        public async Task CrearPedidoAsync_CuandoPrecioCoincideConListaEspecialCliente_NoRequiereAutorizacion()
+        {
+            var prod = new Producto { Id = Guid.NewGuid(), Codigo = "P010", Nombre = "PROD ESPECIAL", Precio = 100m, Stock = 50, Activo = true, Bodega = "CENTRAL" };
+            var cli = new Cliente { CodCliente = "SVC0010", NomCliente = "CLIENTE VIP", Vendedor = "SVWLOBO", INACTIVE = 0, HOLD = 0 };
+
+            _clienteRepoMock.Setup(r => r.ObtenerPorCodigoAsync("SVC0010", It.IsAny<CancellationToken>())).ReturnsAsync(cli);
+            _productoRepoMock.Setup(r => r.ObtenerPorCodigoAsync("P010", It.IsAny<CancellationToken>())).ReturnsAsync(prod);
+            _pedidoRepoMock.Setup(r => r.ObtenerSiguienteCorrelativoAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync("237375");
+            _pedidoRepoMock.Setup(r => r.ObtenerPrecioEspecialClienteAsync("SVC0010", "P010", 5m, "EL SALVADOR", It.IsAny<CancellationToken>())).ReturnsAsync(85m);
+            _pedidoRepoMock.Setup(r => r.CrearAsync(It.IsAny<Pedido>(), It.IsAny<CancellationToken>())).ReturnsAsync((Pedido p, CancellationToken _) => p);
+
+            var req = new CrearPedidoDto
+            {
+                CodCliente = "SVC0010",
+                CodVendedor = "SVWLOBO",
+                Detalles = [new CrearPedidoDetalleDto { CodProducto = "P010", Cantidad = 5, PrecioUnitario = 85m }]
+            };
+
+            var result = await _pedidoService.CrearPedidoAsync(req, "SVWLOBO", CancellationToken.None, "Vendedor");
+
+            Assert.True(result.Success);
+            Assert.NotNull(result.Data);
+            Assert.Equal("Aprobado", result.Data!.Encabezado.Estatus);
+            Assert.Equal(OrderStatus.Approved, result.Data.Encabezado.Status);
+        }
     }
 }

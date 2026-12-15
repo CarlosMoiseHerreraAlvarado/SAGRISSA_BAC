@@ -39,6 +39,7 @@ public sealed class AzureTablePwaMetadataStore : IPwaMetadataStore
 
     private static string IdemPartition(string category) => $"idem-{SanitizeKey(category)}";
     private const string OrderMetaPartition = "order-meta";
+    private const string CobroMetaPartition = "cobro-meta";
     private const string ApprovalPartition = "approval";
     private const string WebhookPartition = "webhook";
 
@@ -124,6 +125,63 @@ public sealed class AzureTablePwaMetadataStore : IPwaMetadataStore
             e.GetString("DireccionEntrega"),
             e.GetDateTime("SavedAtUtc") ?? DateTime.UtcNow);
     }
+
+    public async Task SaveCobroMetadataAsync(CobroMetadataRecord metadata, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(metadata.Correlativo)) return;
+        await EnsureTableAsync(cancellationToken);
+        var entity = new TableEntity(CobroMetaPartition, SanitizeKey(metadata.Correlativo))
+        {
+            ["Correlativo"] = metadata.Correlativo.Trim(),
+            ["ComprobanteUrl"] = metadata.ComprobanteUrl ?? string.Empty,
+            ["FirmaUrl"] = metadata.FirmaUrl ?? string.Empty,
+            ["ReferenciaDetalle"] = metadata.ReferenciaDetalle ?? string.Empty,
+            ["SavedAtUtc"] = metadata.SavedAtUtc
+        };
+        await _table.UpsertEntityAsync(entity, TableUpdateMode.Replace, cancellationToken);
+    }
+
+    public async Task<IReadOnlyDictionary<string, CobroMetadataRecord>> GetCobroMetadataMapAsync(IReadOnlyCollection<string> correlativos, CancellationToken cancellationToken = default)
+    {
+        var result = new Dictionary<string, CobroMetadataRecord>(StringComparer.OrdinalIgnoreCase);
+        if (correlativos is null || correlativos.Count == 0)
+            return result;
+
+        var wanted = correlativos
+            .Where(c => !string.IsNullOrWhiteSpace(c))
+            .Select(c => c.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (wanted.Count == 0)
+            return result;
+
+        await EnsureTableAsync(cancellationToken);
+
+        if (wanted.Count == 1)
+        {
+            var single = wanted.First();
+            var resp = await _table.GetEntityIfExistsAsync<TableEntity>(CobroMetaPartition, SanitizeKey(single), cancellationToken: cancellationToken);
+            if (resp.HasValue && resp.Value is not null)
+                result[single] = ReadCobroMetaEntity(resp.Value, single);
+            return result;
+        }
+
+        await foreach (var entity in _table.QueryAsync<TableEntity>(e => e.PartitionKey == CobroMetaPartition, cancellationToken: cancellationToken))
+        {
+            var corr = entity.GetString("Correlativo") ?? entity.RowKey;
+            if (!wanted.Contains(corr)) continue;
+            result[corr] = ReadCobroMetaEntity(entity, corr);
+        }
+
+        return result;
+    }
+
+    private static CobroMetadataRecord ReadCobroMetaEntity(TableEntity e, string fallbackCorr) => new(
+        e.GetString("Correlativo") ?? fallbackCorr,
+        string.IsNullOrWhiteSpace(e.GetString("ComprobanteUrl")) ? null : e.GetString("ComprobanteUrl"),
+        string.IsNullOrWhiteSpace(e.GetString("FirmaUrl")) ? null : e.GetString("FirmaUrl"),
+        string.IsNullOrWhiteSpace(e.GetString("ReferenciaDetalle")) ? null : e.GetString("ReferenciaDetalle"),
+        e.GetDateTime("SavedAtUtc") ?? DateTime.UtcNow);
 
     public async Task<Aprobacion> UpsertApprovalAsync(Aprobacion aprobacion, CancellationToken cancellationToken = default)
     {

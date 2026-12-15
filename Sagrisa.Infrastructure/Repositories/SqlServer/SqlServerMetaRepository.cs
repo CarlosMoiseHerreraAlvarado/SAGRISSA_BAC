@@ -255,7 +255,7 @@ GROUP BY RTRIM(ISNULL(IDVENDOR, '')),
     }
 
     private static Task<bool> TableExistsAsync(System.Data.Common.DbConnection connection, string tableName, CancellationToken cancellationToken)
-        => SqlObjectMetadataCache.ExistsAsync(connection, tableName, null, cancellationToken);
+        => SqlObjectMetadataCache.CanSelectAsync(connection, tableName, cancellationToken);
 
     private static void AddParam(System.Data.Common.DbCommand cmd, string name, object? value)
     {

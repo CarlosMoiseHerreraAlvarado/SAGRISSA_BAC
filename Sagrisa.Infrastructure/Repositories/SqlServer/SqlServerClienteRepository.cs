@@ -1,5 +1,7 @@
 ﻿using System.Data;
+using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
@@ -7,7 +9,9 @@ using Sagrisa.Infrastructure.Persistence;
 
 namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
-public sealed class SqlServerClienteRepository(SagrisaDbContext db) : IClienteRepository
+public sealed class SqlServerClienteRepository(
+    SagrisaDbContext db,
+    ILogger<SqlServerClienteRepository>? logger = null) : IClienteRepository
 {
     private static readonly TimeSpan NativeClientesCacheTtl = TimeSpan.FromMinutes(2);
     private static readonly SemaphoreSlim NativeClientesLock = new(1, 1);
@@ -18,6 +22,9 @@ public sealed class SqlServerClienteRepository(SagrisaDbContext db) : IClienteRe
         var native = await TryGetNativeClientesAsync(cancellationToken);
         if (native is not null)
             return native;
+
+        if (db.Database.IsSqlServer())
+            return [];
 
         return await db.Clientes.AsNoTracking().OrderBy(x => x.NomCliente).ToListAsync(cancellationToken);
     }
@@ -50,6 +57,9 @@ public sealed class SqlServerClienteRepository(SagrisaDbContext db) : IClienteRe
                 TotalCount = matched.Count
             };
         }
+
+        if (db.Database.IsSqlServer())
+            return new PagedResult<Cliente> { Items = [], PageNumber = pageNumber, PageSize = pageSize, TotalCount = 0 };
 
         var source = await ObtenerQueryAsync(cancellationToken);
         if (!string.IsNullOrWhiteSpace(vendedor))
@@ -86,6 +96,9 @@ public sealed class SqlServerClienteRepository(SagrisaDbContext db) : IClienteRe
         if (native is not null)
             return native.FirstOrDefault(x => string.Equals(x.CodCliente, code, StringComparison.OrdinalIgnoreCase));
 
+        if (db.Database.IsSqlServer())
+            return null;
+
         var source = await ObtenerQueryAsync(cancellationToken);
         return await source.FirstOrDefaultAsync(x => x.CodCliente == code, cancellationToken);
     }
@@ -96,6 +109,9 @@ public sealed class SqlServerClienteRepository(SagrisaDbContext db) : IClienteRe
         var native = await TryGetNativeClientesAsync(cancellationToken);
         if (native is not null)
             return native.Where(x => string.Equals(x.Vendedor, vend, StringComparison.OrdinalIgnoreCase)).ToList();
+
+        if (db.Database.IsSqlServer())
+            return [];
 
         var source = await ObtenerQueryAsync(cancellationToken);
         return await source.Where(x => x.Vendedor == vend)
@@ -149,22 +165,54 @@ public sealed class SqlServerClienteRepository(SagrisaDbContext db) : IClienteRe
             if (cached is not null && cached.Value.ScopeKey == scopeKey && cached.Value.ExpiresAtUtc > now)
                 return cached.Value.Items;
 
-            var svSource = await ResolveTableAsync(conn, cancellationToken, "dbo.TClientes", "dbo.ClientesSV");
-            var gtSource = await ResolveTableAsync(conn, cancellationToken, "dbo.TClientesGT", "dbo.ClientesGT");
+            var svSource = await ResolveSelectableAsync(conn, cancellationToken, "dbo.TClientes", "dbo.ClientesSV");
+            var gtSource = await ResolveSelectableAsync(conn, cancellationToken, "dbo.TClientesGT", "dbo.ClientesGT");
             if (svSource is null && gtSource is null)
-                return null;
+            {
+                return await ObjectExistsAsync(conn, "dbo.clientes", "U", cancellationToken)
+                    ? null
+                    : Array.Empty<Cliente>();
+            }
 
-            var parts = new List<string>(2);
-            if (svSource is not null) parts.Add(BuildNativeClienteSelectSql(svSource, "LPrecios"));
-            if (gtSource is not null) parts.Add(BuildNativeClienteSelectSql(gtSource, "Lprecios"));
+            var combined = new List<Cliente>();
+            var hadFailure = false;
 
-            var sql = string.Join("\nUNION ALL\n", parts);
-            var items = await db.Clientes.FromSqlRaw(sql)
-                .AsNoTracking()
-                .OrderBy(x => x.NomCliente)
-                .ToListAsync(cancellationToken);
+            if (svSource is not null)
+            {
+                try
+                {
+                    var svItems = await db.Clientes.FromSqlRaw(BuildNativeClienteSelectSql(svSource, "LPrecios"))
+                        .AsNoTracking()
+                        .ToListAsync(cancellationToken);
+                    combined.AddRange(svItems);
+                }
+                catch (DbException ex)
+                {
+                    hadFailure = true;
+                    logger?.LogWarning(ex, "No pudo consultarse {ClientSource}; se continúa sin clientes SV.", svSource);
+                }
+            }
 
-            _nativeClientesCache = (scopeKey, DateTime.UtcNow.Add(NativeClientesCacheTtl), items);
+            if (gtSource is not null)
+            {
+                try
+                {
+                    var gtItems = await db.Clientes.FromSqlRaw(BuildNativeClienteSelectSql(gtSource, "Lprecios"))
+                        .AsNoTracking()
+                        .ToListAsync(cancellationToken);
+                    combined.AddRange(gtItems);
+                }
+                catch (DbException ex)
+                {
+                    hadFailure = true;
+                    logger?.LogWarning(ex, "No pudo consultarse {ClientSource}; se continúa sin clientes GT.", gtSource);
+                }
+            }
+
+            var items = combined.OrderBy(x => x.NomCliente).ToList();
+            if (!hadFailure)
+                _nativeClientesCache = (scopeKey, DateTime.UtcNow.Add(NativeClientesCacheTtl), items);
+
             return items;
         }
         finally
@@ -182,8 +230,8 @@ public sealed class SqlServerClienteRepository(SagrisaDbContext db) : IClienteRe
         if (conn.State != ConnectionState.Open)
             await conn.OpenAsync(cancellationToken);
 
-        var svSource = await ResolveTableAsync(conn, cancellationToken, "dbo.TClientes", "dbo.ClientesSV");
-        var gtSource = await ResolveTableAsync(conn, cancellationToken, "dbo.TClientesGT", "dbo.ClientesGT");
+        var svSource = await ResolveSelectableAsync(conn, cancellationToken, "dbo.TClientes", "dbo.ClientesSV");
+        var gtSource = await ResolveSelectableAsync(conn, cancellationToken, "dbo.TClientesGT", "dbo.ClientesGT");
         if (svSource is null && gtSource is null)
             return db.Clientes.AsNoTracking();
 
@@ -225,14 +273,14 @@ SELECT
 FROM {tableName} c
 WHERE ISNULL(c.INACTIVE, 0) <> 1 AND ISNULL(c.HOLD, 0) <> 1";
 
-    private static async Task<string?> ResolveTableAsync(
+    private static async Task<string?> ResolveSelectableAsync(
         System.Data.Common.DbConnection conn,
         CancellationToken cancellationToken,
         params string[] candidates)
     {
         foreach (var candidate in candidates)
         {
-            if (await ObjectExistsAsync(conn, candidate, null, cancellationToken))
+            if (await SqlObjectMetadataCache.CanSelectAsync(conn, candidate, cancellationToken))
                 return candidate;
         }
         return null;

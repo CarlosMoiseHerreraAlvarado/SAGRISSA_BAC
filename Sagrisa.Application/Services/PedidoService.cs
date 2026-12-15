@@ -139,8 +139,20 @@ public class PedidoService : IPedidoService
                 : precioBase;
             if (precioBase > 0m && precioUnitario < precioBase)
             {
-                var descuentoPct = decimal.Round(((precioBase - precioUnitario) / precioBase) * 100m, 1, MidpointRounding.AwayFromZero);
-                lineasBajoPrecioBase.Add($"{producto.Codigo}: Base ${precioBase:0.00} -> ${precioUnitario:0.00} (-{descuentoPct:0.0}%)");
+                var precioEspecial = await _pedidoRepository.ObtenerPrecioEspecialClienteAsync(
+                    cliente.CodCliente,
+                    producto.Codigo,
+                    item.Cantidad,
+                    paisCliente,
+                    cancellationToken);
+                var minAutorizado = precioEspecial is > 0m
+                    ? Math.Min(precioBase, decimal.Round(precioEspecial.Value, 2, MidpointRounding.AwayFromZero))
+                    : precioBase;
+                if (minAutorizado > 0m && precioUnitario < minAutorizado)
+                {
+                    var descuentoPct = decimal.Round(((minAutorizado - precioUnitario) / minAutorizado) * 100m, 1, MidpointRounding.AwayFromZero);
+                    lineasBajoPrecioBase.Add($"{producto.Codigo}: Base ${minAutorizado:0.00} -> ${precioUnitario:0.00} (-{descuentoPct:0.0}%)");
+                }
             }
 
             var precioTotal = decimal.Round(item.Cantidad * precioUnitario, 2, MidpointRounding.AwayFromZero);

@@ -1,6 +1,7 @@
 ﻿using System.Data;
 using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Sagrisa.Application.DTOs.Facturas;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
@@ -10,7 +11,9 @@ using Sagrisa.Infrastructure.Persistence;
 
 namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
-public sealed class SqlServerFacturaRepository(SagrisaDbContext db) : IFacturaRepository
+public sealed class SqlServerFacturaRepository(
+    SagrisaDbContext db,
+    ILogger<SqlServerFacturaRepository>? logger = null) : IFacturaRepository
 {
     public async Task<IReadOnlyCollection<Factura>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
     {
@@ -195,29 +198,36 @@ public sealed class SqlServerFacturaRepository(SagrisaDbContext db) : IFacturaRe
         if (conn.State != ConnectionState.Open)
             await conn.OpenAsync(cancellationToken);
 
-        var svDetail = await ResolveTableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp", "dbo.SAGDetalleFacturasSV");
-        var gtDetail = await ResolveTableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp_GT", "dbo.SAGDetalleFacturasGT");
+        var svDetail = await ResolveSelectableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp", "dbo.SAGDetalleFacturasSV");
+        var gtDetail = await ResolveSelectableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp_GT", "dbo.SAGDetalleFacturasGT");
         if (svDetail is null && gtDetail is null) return list;
 
         var parts = new List<string>(2);
         if (svDetail is not null) parts.Add($"SELECT Producto, Cantidad, PrecioU, TotalPrecio FROM {svDetail} WHERE RTRIM(Documento) = @doc");
         if (gtDetail is not null) parts.Add($"SELECT Producto, Cantidad, PrecioU, TotalPrecio FROM {gtDetail} WHERE RTRIM(Documento) = @doc");
 
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = string.Join("\nUNION ALL\n", parts);
-        var p = cmd.CreateParameter();
-        p.ParameterName = "@doc";
-        p.Value = numFactura.Trim();
-        cmd.Parameters.Add(p);
-
-        using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
+        try
         {
-            var nom = reader.IsDBNull(0) ? string.Empty : reader.GetString(0).Trim();
-            var qty = reader.IsDBNull(1) ? 0m : Convert.ToDecimal(reader.GetValue(1));
-            var price = reader.IsDBNull(2) ? 0m : Convert.ToDecimal(reader.GetValue(2));
-            var total = reader.IsDBNull(3) ? 0m : Convert.ToDecimal(reader.GetValue(3));
-            list.Add(new FacturaItemDto(nom, qty, price, total));
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = string.Join("\nUNION ALL\n", parts);
+            var p = cmd.CreateParameter();
+            p.ParameterName = "@doc";
+            p.Value = numFactura.Trim();
+            cmd.Parameters.Add(p);
+
+            using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var nom = reader.IsDBNull(0) ? string.Empty : reader.GetString(0).Trim();
+                var qty = reader.IsDBNull(1) ? 0m : Convert.ToDecimal(reader.GetValue(1));
+                var price = reader.IsDBNull(2) ? 0m : Convert.ToDecimal(reader.GetValue(2));
+                var total = reader.IsDBNull(3) ? 0m : Convert.ToDecimal(reader.GetValue(3));
+                list.Add(new FacturaItemDto(nom, qty, price, total));
+            }
+        }
+        catch (DbException ex)
+        {
+            logger?.LogWarning(ex, "No fue posible consultar el detalle de factura {NumFactura} desde vistas ERP.", numFactura);
         }
         return list;
     }
@@ -236,62 +246,104 @@ public sealed class SqlServerFacturaRepository(SagrisaDbContext db) : IFacturaRe
 
         var (includeSv, includeGt) = ResolveCountryScope(codCliente, codClientesCsv, numFactura);
 
-        var hasPendSv = includeSv && await ObjectExistsAsync(conn, "dbo.SAGListadoFacturasSV", null, cancellationToken);
-        var hasPendGt = includeGt && await ObjectExistsAsync(conn, "dbo.SAGListadoFacturasGT", null, cancellationToken);
+        var hasCxcLocal = await CanSelectAsync(conn, "dbo.SAGSaldosCXCMovilSV", cancellationToken);
+        var hasPendSv = includeSv && await CanSelectAsync(conn, "dbo.SAGListadoFacturasSV", cancellationToken);
+        var hasPendGt = includeGt && await CanSelectAsync(conn, "dbo.SAGListadoFacturasGT", cancellationToken);
         var saldosTable = includeSv
-            ? await ResolveTableAsync(conn, cancellationToken, "dbo.SAGSaldosFacturasSV", "dbo.SAGSaldosFacturas")
-            : (await ObjectExistsAsync(conn, "dbo.SAGSaldosFacturas", null, cancellationToken) ? "dbo.SAGSaldosFacturas" : null);
-        var histSvTable = includeSv ? await ResolveTableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp", "dbo.SAGDetalleFacturasSV") : null;
-        var histGtTable = includeGt ? await ResolveTableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp_GT", "dbo.SAGDetalleFacturasGT") : null;
+            ? await ResolveSelectableAsync(conn, cancellationToken, "dbo.SAGSaldosFacturasSV", "dbo.SAGSaldosFacturas")
+            : (await CanSelectAsync(conn, "dbo.SAGSaldosFacturas", cancellationToken) ? "dbo.SAGSaldosFacturas" : null);
+        var histSvTable = includeSv ? await ResolveSelectableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp", "dbo.SAGDetalleFacturasSV") : null;
+        var histGtTable = includeGt ? await ResolveSelectableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp_GT", "dbo.SAGDetalleFacturasGT") : null;
 
-        if (!hasPendSv && !hasPendGt && saldosTable is null && histSvTable is null && histGtTable is null)
+        if (!hasCxcLocal && !hasPendSv && !hasPendGt && saldosTable is null && histSvTable is null && histGtTable is null)
             return await db.Facturas.AsNoTracking().OrderByDescending(x => x.FechaEmision).ToListAsync(cancellationToken);
+
+        var cxcWhere = BuildWhereClause("f.CodCliente", "f.FAC", codCliente, codClientesCsv, numFactura, null);
+        if (includeSv && !includeGt)
+            cxcWhere += " AND RTRIM(LTRIM(ISNULL(f.Pais, 'SV'))) = 'SV'";
+        else if (!includeSv && includeGt)
+            cxcWhere += " AND RTRIM(LTRIM(ISNULL(f.Pais, 'GT'))) = 'GT'";
 
         var pendWhere = BuildWhereClause("f.CodigoCliente", "f.Factura", codCliente, codClientesCsv, numFactura, null);
         var histWhere = BuildWhereClause("h.CodCliente", "h.Documento", codCliente, codClientesCsv, numFactura, histCutoff);
         var topClause = maxHistPerCountry.HasValue ? $"TOP ({maxHistPerCountry.Value}) " : string.Empty;
 
-        var pendParts = new List<string>(3);
+        var viewPendParts = new List<string>(3);
         if (hasPendSv)
-            pendParts.Add(BuildPendingSelectSql("dbo.SAGListadoFacturasSV", 1, pendWhere));
+            viewPendParts.Add(BuildPendingSelectSql("dbo.SAGListadoFacturasSV", 2, pendWhere));
 
         if (hasPendGt)
-            pendParts.Add(BuildPendingSelectSql("dbo.SAGListadoFacturasGT", 2, pendWhere));
+            viewPendParts.Add(BuildPendingSelectSql("dbo.SAGListadoFacturasGT", 3, pendWhere));
 
         if (saldosTable is not null)
-            pendParts.Add(BuildPendingSelectSql(saldosTable, 3, $"{pendWhere} AND ISNULL(f.Saldo, 0) > 0"));
+            viewPendParts.Add(BuildPendingSelectSql(saldosTable, 4, $"{pendWhere} AND ISNULL(f.Saldo, 0) > 0"));
 
         var histParts = new List<string>(2);
         if (histSvTable is not null)
-            histParts.Add(BuildHistorySelectSql(histSvTable, 4, "hist_sv", topClause, histWhere, maxHistPerCountry));
+            histParts.Add(BuildHistorySelectSql(histSvTable, 5, "hist_sv", topClause, histWhere, maxHistPerCountry));
 
         if (histGtTable is not null)
-            histParts.Add(BuildHistorySelectSql(histGtTable, 5, "hist_gt", topClause, histWhere, maxHistPerCountry));
+            histParts.Add(BuildHistorySelectSql(histGtTable, 6, "hist_gt", topClause, histWhere, maxHistPerCountry));
 
         var bestByNum = new Dictionary<string, (int Prio, Factura Item)>(StringComparer.OrdinalIgnoreCase);
         var now = DateTime.UtcNow;
 
-        if (pendParts.Count > 0)
+        // 1. Fuente local primaria en Movil (dbo.SAGSaldosCXCMovilSV: cartera abierta SV y GT sin depender de BDs externas)
+        if (hasCxcLocal)
         {
-            await ExecuteFacturaUnionAsync(conn, pendParts, bestByNum, now, codCliente, codClientesCsv, numFactura, null, commandTimeoutSeconds: 20, cancellationToken);
+            try
+            {
+                await ExecuteFacturaUnionAsync(
+                    conn,
+                    [BuildSaldosCxcSelectSql(cxcWhere)],
+                    bestByNum,
+                    now,
+                    codCliente,
+                    codClientesCsv,
+                    numFactura,
+                    null,
+                    commandTimeoutSeconds: 20,
+                    cancellationToken);
+            }
+            catch (DbException ex)
+            {
+                logger?.LogWarning(ex, "Error al consultar dbo.SAGSaldosCXCMovilSV; se continuará con fuentes alternas.");
+            }
         }
 
+        // 2. Vistas cross-database de alertas/saldos (GPSAG, NUTGT, DESARROLLOWEB) aisladas para no tumbar si falta permiso
+        if (viewPendParts.Count > 0)
+        {
+            try
+            {
+                await ExecuteFacturaUnionAsync(conn, viewPendParts, bestByNum, now, codCliente, codClientesCsv, numFactura, null, commandTimeoutSeconds: 20, cancellationToken);
+            }
+            catch (DbException ex)
+            {
+                logger?.LogWarning(ex, "Vistas cross-DB de facturas pendientes no disponibles; se mantiene cartera de dbo.SAGSaldosCXCMovilSV.");
+            }
+        }
+
+        // 3. Historial ERP (GPSAG / NUTGT)
         if (histParts.Count > 0)
         {
-            if (pendParts.Count > 0)
+            try
             {
-                try
-                {
-                    await ExecuteFacturaUnionAsync(conn, histParts, bestByNum, now, codCliente, codClientesCsv, numFactura, histCutoff, commandTimeoutSeconds: 18, cancellationToken);
-                }
-                catch (DbException)
-                {
-                    // Si el historial ERP excede el tiempo al consultar decenas de clientes, priorizar facturas pendientes sin fallar con 500.
-                }
+                await ExecuteFacturaUnionAsync(
+                    conn,
+                    histParts,
+                    bestByNum,
+                    now,
+                    codCliente,
+                    codClientesCsv,
+                    numFactura,
+                    histCutoff,
+                    commandTimeoutSeconds: hasCxcLocal || viewPendParts.Count > 0 ? 18 : 30,
+                    cancellationToken);
             }
-            else
+            catch (DbException ex)
             {
-                await ExecuteFacturaUnionAsync(conn, histParts, bestByNum, now, codCliente, codClientesCsv, numFactura, histCutoff, commandTimeoutSeconds: 30, cancellationToken);
+                logger?.LogWarning(ex, "Historial ERP de facturas no disponible o excedió el tiempo; se priorizan facturas activas.");
             }
         }
 
@@ -410,6 +462,21 @@ public sealed class SqlServerFacturaRepository(SagrisaDbContext db) : IFacturaRe
         cmd.Parameters.Add(p);
     }
 
+    private static string BuildSaldosCxcSelectSql(string cxcWhere) => $@"
+SELECT
+    1 AS prio,
+    CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(f.FAC)) + '_' + RTRIM(LTRIM(f.CodCliente)))) AS id,
+    RTRIM(LTRIM(f.FAC))                                                      AS num_factura,
+    RTRIM(LTRIM(f.CodCliente))                                               AS cod_cliente,
+    CONVERT(datetime2(3), DATEADD(DAY, -30, f.FechaVence))                   AS fecha_emision,
+    CONVERT(datetime2(3), f.FechaVence)                                      AS fecha_vencimiento,
+    CONVERT(decimal(18,2), ISNULL(f.Saldo, 0))                               AS total_factura,
+    CONVERT(decimal(18,2), ISNULL(f.Saldo, 0))                               AS saldo,
+    CONVERT(smallint, CASE WHEN f.FechaVence < GETUTCDATE() THEN 6 ELSE 1 END) AS status
+FROM dbo.SAGSaldosCXCMovilSV f
+WHERE f.FAC IS NOT NULL AND RTRIM(LTRIM(f.FAC)) <> ''
+  AND ISNULL(f.Saldo, 0) > 0{cxcWhere}";
+
     private static string BuildPendingSelectSql(string tableName, int prio, string pendWhere) => $@"
 SELECT
     {prio} AS prio,
@@ -453,18 +520,24 @@ WHERE f.Factura IS NOT NULL AND RTRIM(LTRIM(f.Factura)) <> ''{pendWhere}";
             : body;
     }
 
-    private static async Task<string?> ResolveTableAsync(
+    private static async Task<string?> ResolveSelectableAsync(
         DbConnection conn,
         CancellationToken cancellationToken,
         params string[] candidates)
     {
         foreach (var candidate in candidates)
         {
-            if (await ObjectExistsAsync(conn, candidate, null, cancellationToken))
+            if (await CanSelectAsync(conn, candidate, cancellationToken))
                 return candidate;
         }
         return null;
     }
+
+    private static Task<bool> CanSelectAsync(
+        DbConnection conn,
+        string objectName,
+        CancellationToken cancellationToken)
+        => SqlObjectMetadataCache.CanSelectAsync(conn, objectName, cancellationToken);
 
     private static Task<bool> ObjectExistsAsync(
         DbConnection conn,

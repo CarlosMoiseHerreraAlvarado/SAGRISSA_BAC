@@ -938,13 +938,76 @@ WHERE {numFilter};";
             detalle.OrderId = orderId;
     }
 
+    public async Task<decimal?> ObtenerPrecioEspecialClienteAsync(
+        string codCliente,
+        string codProducto,
+        decimal cantidad,
+        string? pais = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!db.Database.IsSqlServer() || string.IsNullOrWhiteSpace(codCliente) || string.IsNullOrWhiteSpace(codProducto))
+            return null;
+
+        var conn = await OpenConnectionAsync(cancellationToken);
+        var hasStd = await CanSelectAsync(conn, "dbo.WS_ClienteListPrecio", cancellationToken);
+        var hasAgri = await CanSelectAsync(conn, "dbo.WS_ClienteListPrecio_AGRI", cancellationToken);
+        if (!hasStd && !hasAgri)
+            return null;
+
+        var codPais = string.Equals(pais?.Trim(), "GUATEMALA", StringComparison.OrdinalIgnoreCase) ||
+                      codCliente.Trim().StartsWith("GT", StringComparison.OrdinalIgnoreCase)
+            ? "GT"
+            : "SV";
+
+        var queries = new List<string>(2);
+        if (hasStd)
+        {
+            queries.Add(@"
+SELECT CAST(PrecioUOferta AS decimal(18,4)) AS Precio
+FROM dbo.WS_ClienteListPrecio
+WHERE CodCliente = @CodCliente
+  AND CodProd = @CodProd
+  AND ISNULL(PrecioUOferta, 0) > 0
+  AND ISNULL(Cantidad, 1) <= @Cantidad
+  AND (NULLIF(RTRIM(ISNULL(CodPais, '')), '') IS NULL OR RTRIM(CodPais) = @CodPais)");
+        }
+        if (hasAgri)
+        {
+            queries.Add(@"
+SELECT CAST(Precio AS decimal(18,4)) AS Precio
+FROM dbo.WS_ClienteListPrecio_AGRI
+WHERE CodCliente = @CodCliente
+  AND CodProd = @CodProd
+  AND ISNULL(Precio, 0) > 0
+  AND (NULLIF(RTRIM(ISNULL(CodPais, '')), '') IS NULL OR RTRIM(CodPais) = @CodPais)");
+        }
+
+        try
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"SELECT MIN(Precio) FROM ({string.Join("\nUNION ALL\n", queries)}) p;";
+            AddParam(cmd, "@CodCliente", codCliente.Trim());
+            AddParam(cmd, "@CodProd", codProducto.Trim());
+            AddParam(cmd, "@Cantidad", cantidad);
+            AddParam(cmd, "@CodPais", codPais);
+
+            var obj = await cmd.ExecuteScalarAsync(cancellationToken);
+            return obj is null || obj == DBNull.Value ? null : Convert.ToDecimal(obj, CultureInfo.InvariantCulture);
+        }
+        catch (System.Data.Common.DbException ex)
+        {
+            logger?.LogWarning(ex, "No pudo consultarse precio especial para {CodCliente}/{CodProducto}.", codCliente, codProducto);
+            return null;
+        }
+    }
+
     private static async Task<IReadOnlyList<string>> ResolveStockTablesAsync(
         System.Data.Common.DbConnection conn,
         System.Data.Common.DbTransaction dbTx,
         string? pais,
         CancellationToken cancellationToken)
     {
-        if (await ObjectExistsAsync(conn, "dbo.SAGMovilExistencias", cancellationToken, dbTx))
+        if (await CanSelectAsync(conn, "dbo.SAGMovilExistencias", cancellationToken, dbTx))
             return ["dbo.SAGMovilExistencias"];
 
         var isGt = string.Equals(pais?.Trim(), "GUATEMALA", StringComparison.OrdinalIgnoreCase);
@@ -952,27 +1015,35 @@ WHERE {numFilter};";
         var secondary = isGt ? "dbo.SAGMovilExistenciasSV" : "dbo.SAGMovilExistenciasGT";
 
         var list = new List<string>(2);
-        if (await ObjectExistsAsync(conn, preferred, cancellationToken, dbTx))
+        if (await CanSelectAsync(conn, preferred, cancellationToken, dbTx))
             list.Add(preferred);
-        else if (await ObjectExistsAsync(conn, secondary, cancellationToken, dbTx))
+        else if (await CanSelectAsync(conn, secondary, cancellationToken, dbTx))
             list.Add(secondary);
         return list;
     }
 
-    private static async Task<decimal?> ReadNativeStockAsync(
+    private async Task<decimal?> ReadNativeStockAsync(
         System.Data.Common.DbConnection conn,
         System.Data.Common.DbTransaction dbTx,
         IReadOnlyList<string> stockTables,
         string codProducto,
         CancellationToken cancellationToken)
     {
-        using var cmd = conn.CreateCommand();
-        cmd.Transaction = dbTx;
-        var unions = stockTables.Select(t => $"SELECT ISNULL(Existencia, 0) AS Existencia FROM {t} WHERE RTRIM(LTRIM(CodProducto)) = @Cod");
-        cmd.CommandText = $"SELECT SUM(Existencia) FROM ({string.Join(" UNION ALL ", unions)}) AS s;";
-        AddParam(cmd, "@Cod", codProducto.Trim());
-        var obj = await cmd.ExecuteScalarAsync(cancellationToken);
-        return obj is null || obj == DBNull.Value ? null : Convert.ToDecimal(obj);
+        try
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = dbTx;
+            var unions = stockTables.Select(t => $"SELECT ISNULL(Existencia, 0) AS Existencia FROM {t} WHERE RTRIM(LTRIM(CodProducto)) = @Cod");
+            cmd.CommandText = $"SELECT SUM(Existencia) FROM ({string.Join(" UNION ALL ", unions)}) AS s;";
+            AddParam(cmd, "@Cod", codProducto.Trim());
+            var obj = await cmd.ExecuteScalarAsync(cancellationToken);
+            return obj is null || obj == DBNull.Value ? null : Convert.ToDecimal(obj);
+        }
+        catch (System.Data.Common.DbException ex)
+        {
+            logger?.LogWarning(ex, "No fue posible verificar inventario nativo para {CodProducto} al confirmar pedido.", codProducto);
+            return null;
+        }
     }
 
     private async Task<System.Data.Common.DbConnection> OpenConnectionAsync(CancellationToken cancellationToken)

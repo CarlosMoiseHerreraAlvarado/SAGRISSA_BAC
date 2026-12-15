@@ -53,4 +53,24 @@ public class PwaMetadataStoreTests
         Assert.True(decided);
         Assert.Empty(await store.GetPendingApprovalsAsync());
     }
+
+    [Fact]
+    public async Task CobroMetadata_RoundTripAndBatchLookup_PreservesEvidenceAndReference()
+    {
+        var store = new InMemoryPwaMetadataStore();
+
+        await store.SaveCobroMetadataAsync(new CobroMetadataRecord(
+            "CI004546",
+            "cobros/ci004546/comprobante.png",
+            "firmado-cliente",
+            "REF-BANCO-9988",
+            DateTime.UtcNow));
+
+        var map = await store.GetCobroMetadataMapAsync(["CI004546", "CI999999"]);
+        Assert.Single(map);
+        Assert.True(map.TryGetValue("CI004546", out var meta));
+        Assert.Equal("cobros/ci004546/comprobante.png", meta!.ComprobanteUrl);
+        Assert.Equal("firmado-cliente", meta.FirmaUrl);
+        Assert.Equal("REF-BANCO-9988", meta.ReferenciaDetalle);
+    }
 }

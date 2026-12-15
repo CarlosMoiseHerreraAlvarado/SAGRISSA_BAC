@@ -171,9 +171,9 @@ public sealed class SqlServerUsuarioRepository(SagrisaDbContext db) : IUsuarioRe
             await conn.OpenAsync(cancellationToken);
         }
 
-        var hasNative = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.UsuariosMovil", "U", cancellationToken);
+        var hasNative = await SqlObjectMetadataCache.CanSelectAsync(conn, "dbo.UsuariosMovil", cancellationToken);
         if (!hasNative) return null;
-        var hasNativeNueva = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.UsuariosMovil_Nueva", "U", cancellationToken);
+        var hasNativeNueva = await SqlObjectMetadataCache.CanSelectAsync(conn, "dbo.UsuariosMovil_Nueva", cancellationToken);
 
         var unionNuevaSql = hasNativeNueva ? @"
     UNION ALL
@@ -359,7 +359,7 @@ WHERE w.Password IS NOT NULL AND LTRIM(RTRIM(w.Password)) <> ''{idFilterSql};";
             await conn.OpenAsync(cancellationToken);
         }
 
-        if (!await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.WS_Cliente", null, cancellationToken))
+        if (!await SqlObjectMetadataCache.CanSelectAsync(conn, "dbo.WS_Cliente", cancellationToken))
             return null;
 
         var (svTable, gtTable) = await ResolveNativeClientTablesAsync(conn, cancellationToken);
@@ -371,7 +371,22 @@ WHERE w.Password IS NOT NULL AND LTRIM(RTRIM(w.Password)) <> ''{idFilterSql};";
         p.Value = identifier.Trim();
         cmd.Parameters.Add(p);
 
-        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        System.Data.Common.DbDataReader reader;
+        try
+        {
+            reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        }
+        catch (System.Data.Common.DbException)
+        {
+            await using var fallbackCmd = conn.CreateCommand();
+            fallbackCmd.CommandText = BuildNativeClientSelectSql((string?)null, (string?)null, filterByIdentifier: true);
+            var fp = fallbackCmd.CreateParameter();
+            fp.ParameterName = "@id";
+            fp.Value = identifier.Trim();
+            fallbackCmd.Parameters.Add(fp);
+            reader = await fallbackCmd.ExecuteReaderAsync(cancellationToken);
+        }
+        await using var disposableReader = reader;
         if (!await reader.ReadAsync(cancellationToken)) return null;
 
         var codCliente = ReadTrimmed(reader, 0);
@@ -406,7 +421,7 @@ WHERE w.Password IS NOT NULL AND LTRIM(RTRIM(w.Password)) <> ''{idFilterSql};";
             await conn.OpenAsync(cancellationToken);
         }
 
-        if (!await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.WS_Cliente", null, cancellationToken))
+        if (!await SqlObjectMetadataCache.CanSelectAsync(conn, "dbo.WS_Cliente", cancellationToken))
             return null;
 
         var (svTable, gtTable) = await ResolveNativeClientTablesAsync(conn, cancellationToken);
@@ -414,7 +429,18 @@ WHERE w.Password IS NOT NULL AND LTRIM(RTRIM(w.Password)) <> ''{idFilterSql};";
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = BuildNativeClientSelectSql(svTable, gtTable, filterByIdentifier: false);
 
-        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        System.Data.Common.DbDataReader reader;
+        try
+        {
+            reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        }
+        catch (System.Data.Common.DbException)
+        {
+            await using var fallbackCmd = conn.CreateCommand();
+            fallbackCmd.CommandText = BuildNativeClientSelectSql((string?)null, (string?)null, filterByIdentifier: false);
+            reader = await fallbackCmd.ExecuteReaderAsync(cancellationToken);
+        }
+        await using var disposableReader = reader;
         while (await reader.ReadAsync(cancellationToken))
         {
             var codCliente = ReadTrimmed(reader, 0);
@@ -446,15 +472,15 @@ WHERE w.Password IS NOT NULL AND LTRIM(RTRIM(w.Password)) <> ''{idFilterSql};";
         System.Data.Common.DbConnection conn,
         CancellationToken cancellationToken)
     {
-        var svTable = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.TClientes", null, cancellationToken)
+        var svTable = await SqlObjectMetadataCache.CanSelectAsync(conn, "dbo.TClientes", cancellationToken)
             ? "dbo.TClientes"
-            : (await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.ClientesSV", null, cancellationToken)
+            : (await SqlObjectMetadataCache.CanSelectAsync(conn, "dbo.ClientesSV", cancellationToken)
                 ? "dbo.ClientesSV"
                 : null);
 
-        var gtTable = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.TClientesGT", null, cancellationToken)
+        var gtTable = await SqlObjectMetadataCache.CanSelectAsync(conn, "dbo.TClientesGT", cancellationToken)
             ? "dbo.TClientesGT"
-            : (await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.ClientesGT", null, cancellationToken)
+            : (await SqlObjectMetadataCache.CanSelectAsync(conn, "dbo.ClientesGT", cancellationToken)
                 ? "dbo.ClientesGT"
                 : null);
 

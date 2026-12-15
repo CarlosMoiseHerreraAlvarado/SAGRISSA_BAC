@@ -1,5 +1,7 @@
 ﻿using System.Data;
+using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
@@ -7,7 +9,9 @@ using Sagrisa.Infrastructure.Persistence;
 
 namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
-public sealed class SqlServerProductoRepository(SagrisaDbContext db) : IProductoRepository
+public sealed class SqlServerProductoRepository(
+    SagrisaDbContext db,
+    ILogger<SqlServerProductoRepository>? logger = null) : IProductoRepository
 {
     private static readonly TimeSpan NativeCatalogCacheTtl = TimeSpan.FromMinutes(2);
     private static readonly SemaphoreSlim NativeCatalogLock = new(1, 1);
@@ -18,6 +22,9 @@ public sealed class SqlServerProductoRepository(SagrisaDbContext db) : IProducto
         var native = await TryGetNativeCatalogAsync(cancellationToken);
         if (native is not null)
             return native;
+
+        if (db.Database.IsSqlServer())
+            return [];
 
         return await db.Productos.AsNoTracking().OrderBy(x => x.Nombre).ToListAsync(cancellationToken);
     }
@@ -55,6 +62,9 @@ public sealed class SqlServerProductoRepository(SagrisaDbContext db) : IProducto
                 TotalCount = matched.Count
             };
         }
+
+        if (db.Database.IsSqlServer())
+            return new PagedResult<Producto> { Items = [], PageNumber = pageNumber, PageSize = pageSize, TotalCount = 0 };
 
         var source = db.Productos.AsNoTracking();
         if (!string.IsNullOrWhiteSpace(familia) && !string.Equals(familia, "Todos", StringComparison.OrdinalIgnoreCase))
@@ -104,6 +114,9 @@ public sealed class SqlServerProductoRepository(SagrisaDbContext db) : IProducto
         if (native is not null)
             return native.FirstOrDefault(x => string.Equals(x.Codigo, code, StringComparison.OrdinalIgnoreCase));
 
+        if (db.Database.IsSqlServer())
+            return null;
+
         return await db.Productos.AsNoTracking().FirstOrDefaultAsync(x => x.Codigo == code, cancellationToken);
     }
 
@@ -112,6 +125,9 @@ public sealed class SqlServerProductoRepository(SagrisaDbContext db) : IProducto
         var native = await TryGetNativeCatalogAsync(cancellationToken);
         if (native is not null)
             return native.FirstOrDefault(x => x.Id == id);
+
+        if (db.Database.IsSqlServer())
+            return null;
 
         return await db.Productos.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
     }
@@ -163,19 +179,35 @@ public sealed class SqlServerProductoRepository(SagrisaDbContext db) : IProducto
 
             var sources = await ResolveCatalogSourcesAsync(conn, cancellationToken);
             if (sources.Count == 0)
-                return null;
+            {
+                return await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.productos", "U", cancellationToken)
+                    ? null
+                    : Array.Empty<Producto>();
+            }
 
-            var sql = string.Join(
-                "\nUNION ALL\n",
-                sources.Select(s => BuildProductSelectSql(s.ExistTable, s.LoteTable, s.PaisCode)));
+            var combined = new List<Producto>();
+            var hadFailure = false;
 
-            // 1 sola consulta ordenada al servidor SQL para servir todas las páginas (1000 c/u) y búsquedas sin repetir COUNT(*) + OFFSET.
-            var items = await db.Productos.FromSqlRaw(sql)
-                .AsNoTracking()
-                .OrderBy(x => x.Nombre)
-                .ToListAsync(cancellationToken);
+            foreach (var source in sources)
+            {
+                try
+                {
+                    var sql = BuildProductSelectSql(source.ExistTable, source.LoteTable, source.PaisCode);
+                    var partItems = await db.Productos.FromSqlRaw(sql)
+                        .AsNoTracking()
+                        .ToListAsync(cancellationToken);
+                    combined.AddRange(partItems);
+                }
+                catch (DbException ex)
+                {
+                    hadFailure = true;
+                    logger?.LogWarning(ex, "No pudo consultarse {ExistTable}; se continúa con fuentes disponibles.", source.ExistTable);
+                }
+            }
 
-            _nativeCatalogCache = (scopeKey, DateTime.UtcNow.Add(NativeCatalogCacheTtl), items);
+            var items = combined.OrderBy(x => x.Nombre).ToList();
+            if (!hadFailure)
+                _nativeCatalogCache = (scopeKey, DateTime.UtcNow.Add(NativeCatalogCacheTtl), items);
             return items;
         }
         finally
@@ -303,5 +335,5 @@ FROM {existTable} e";
         System.Data.Common.DbConnection conn,
         string objectName,
         CancellationToken cancellationToken)
-        => SqlObjectMetadataCache.ExistsAsync(conn, objectName, null, cancellationToken);
+        => SqlObjectMetadataCache.CanSelectAsync(conn, objectName, cancellationToken);
 }

@@ -12,6 +12,7 @@ public sealed class InMemoryPwaMetadataStore : IPwaMetadataStore
 {
     private readonly ConcurrentDictionary<string, string> _idempotency = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, OrderMetadataRecord> _orderMetadata = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, CobroMetadataRecord> _cobroMetadata = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, Aprobacion> _approvals = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, WebhookEvent> _webhooks = new(StringComparer.OrdinalIgnoreCase);
 
@@ -43,6 +44,29 @@ public sealed class InMemoryPwaMetadataStore : IPwaMetadataStore
 
     public Task<OrderMetadataRecord?> GetOrderMetadataAsync(string numPedido, CancellationToken cancellationToken = default)
         => Task.FromResult(_orderMetadata.TryGetValue(numPedido.Trim(), out var meta) ? meta : null);
+
+    public Task SaveCobroMetadataAsync(CobroMetadataRecord metadata, CancellationToken cancellationToken = default)
+    {
+        if (!string.IsNullOrWhiteSpace(metadata.Correlativo))
+            _cobroMetadata[metadata.Correlativo.Trim()] = metadata;
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyDictionary<string, CobroMetadataRecord>> GetCobroMetadataMapAsync(IReadOnlyCollection<string> correlativos, CancellationToken cancellationToken = default)
+    {
+        var result = new Dictionary<string, CobroMetadataRecord>(StringComparer.OrdinalIgnoreCase);
+        if (correlativos is null || correlativos.Count == 0)
+            return Task.FromResult<IReadOnlyDictionary<string, CobroMetadataRecord>>(result);
+
+        foreach (var corr in correlativos)
+        {
+            if (string.IsNullOrWhiteSpace(corr)) continue;
+            var key = corr.Trim();
+            if (_cobroMetadata.TryGetValue(key, out var rec))
+                result[key] = rec;
+        }
+        return Task.FromResult<IReadOnlyDictionary<string, CobroMetadataRecord>>(result);
+    }
 
     public Task<Aprobacion> UpsertApprovalAsync(Aprobacion aprobacion, CancellationToken cancellationToken = default)
     {

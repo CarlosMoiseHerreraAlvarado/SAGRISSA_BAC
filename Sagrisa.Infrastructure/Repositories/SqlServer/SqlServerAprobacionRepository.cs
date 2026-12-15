@@ -107,7 +107,7 @@ ORDER BY ISNULL(FechHoraInsert, FechaPedido) DESC;";
     }
 
     private static Task<bool> ObjectExistsAsync(System.Data.Common.DbConnection conn, string objectName, CancellationToken cancellationToken)
-        => SqlObjectMetadataCache.ExistsAsync(conn, objectName, null, cancellationToken);
+        => SqlObjectMetadataCache.CanSelectAsync(conn, objectName, cancellationToken);
 
     private static Guid CreateDeterministicGuid(string input)
     {
