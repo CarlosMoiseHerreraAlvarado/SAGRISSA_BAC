@@ -390,7 +390,8 @@ SELECT @cobroRows;";
         CancellationToken cancellationToken)
     {
         var hasFacturas = await ObjectExistsAsync(conn, "dbo.CalenReportFacturas", cancellationToken);
-        var hasEvidencia = await ObjectExistsAsync(conn, "dbo.CalenlEvidenciaCobrosFactura", cancellationToken);
+        var hasEvidencia = await ObjectExistsAsync(conn, "dbo.CalenlEvidenciaCobrosFactura", cancellationToken)
+            && await ColumnExistsAsync(conn, "dbo.CalenlEvidenciaCobrosFactura", "RutaEvidencia", cancellationToken);
         var filters = new List<string>();
         using var cmd = conn.CreateCommand();
 
@@ -539,6 +540,14 @@ ORDER BY c.Fecha DESC, c.Correlativo DESC;";
         string objectName,
         CancellationToken cancellationToken)
         => SqlObjectMetadataCache.ExistsAsync(conn, objectName, null, cancellationToken);
+
+    private static Task<bool> ColumnExistsAsync(
+        System.Data.Common.DbConnection conn,
+        string objectName,
+        string columnName,
+        CancellationToken cancellationToken,
+        System.Data.Common.DbTransaction? tx = null)
+        => SqlObjectMetadataCache.ColumnExistsAsync(conn, objectName, columnName, cancellationToken, tx);
 
     private static PaymentMethod MapNativePaymentMethod(string? tipo) => (tipo ?? string.Empty).Trim().ToLowerInvariant() switch
     {
@@ -700,20 +709,24 @@ END";
             await cmdFac.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        foreach (var evi in command.Evidencias)
+        if (command.Evidencias.Count > 0 && await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.CalenlEvidenciaCobrosFactura", "U", cancellationToken, dbTx))
         {
-            await using var cmdEvi = conn.CreateCommand();
-            cmdEvi.Transaction = dbTx;
-            cmdEvi.CommandText = @"
-IF OBJECT_ID('dbo.CalenlEvidenciaCobrosFactura', 'U') IS NOT NULL
-BEGIN
-    INSERT INTO dbo.CalenlEvidenciaCobrosFactura (Correlativo, RutaEvidencia, IdentificadorPago)
-    VALUES (@Correlativo, @RutaEvidencia, @IdentificadorPago);
-END";
-            AddParam(cmdEvi, "@Correlativo", Truncate(correlativo, 50));
-            AddParam(cmdEvi, "@RutaEvidencia", Truncate(evi.RutaEvidencia, 500));
-            AddParam(cmdEvi, "@IdentificadorPago", Truncate(evi.IdentificadorPago, 50));
-            await cmdEvi.ExecuteNonQueryAsync(cancellationToken);
+            var hasRutaEvidencia = await ColumnExistsAsync(conn, "dbo.CalenlEvidenciaCobrosFactura", "RutaEvidencia", cancellationToken, dbTx);
+            foreach (var evi in command.Evidencias)
+            {
+                await using var cmdEvi = conn.CreateCommand();
+                cmdEvi.Transaction = dbTx;
+                cmdEvi.CommandText = hasRutaEvidencia
+                    ? @"INSERT INTO dbo.CalenlEvidenciaCobrosFactura (Correlativo, RutaEvidencia, IdentificadorPago)
+VALUES (@Correlativo, @RutaEvidencia, @IdentificadorPago);"
+                    : @"INSERT INTO dbo.CalenlEvidenciaCobrosFactura (Correlativo, IdentificadorPago)
+VALUES (@Correlativo, @IdentificadorPago);";
+                AddParam(cmdEvi, "@Correlativo", Truncate(correlativo, 50));
+                if (hasRutaEvidencia)
+                    AddParam(cmdEvi, "@RutaEvidencia", Truncate(evi.RutaEvidencia, 500));
+                AddParam(cmdEvi, "@IdentificadorPago", Truncate(evi.IdentificadorPago, 50));
+                await cmdEvi.ExecuteNonQueryAsync(cancellationToken);
+            }
         }
     }
 

@@ -77,7 +77,7 @@ namespace Sagrisa.Application.Services
             }
 
             var page = Math.Max(1, filter.PageNumber);
-            var size = Math.Clamp(filter.PageSize, 1, 100);
+            var size = Math.Clamp(filter.PageSize, 1, 500);
             var list = query.OrderBy(x => x.NomCliente).ToList();
             return ApiResponse<PagedResult<ClienteDto>>.Ok(new PagedResult<ClienteDto>
             {

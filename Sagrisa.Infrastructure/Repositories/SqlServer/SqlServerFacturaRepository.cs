@@ -104,8 +104,8 @@ public sealed class SqlServerFacturaRepository(SagrisaDbContext db) : IFacturaRe
             codCliente: null,
             codClientesCsv: csv,
             numFactura: null,
-            histCutoff: normalized.Count > 25 ? DateTime.UtcNow.AddMonths(-12) : null,
-            maxHistPerCountry: normalized.Count > 25 ? Math.Max(page * size, 1000) : null,
+            histCutoff: normalized.Count > 25 ? DateTime.UtcNow.AddMonths(-3) : null,
+            maxHistPerCountry: normalized.Count > 25 ? Math.Clamp(page * size, 50, 250) : null,
             cancellationToken: cancellationToken);
 
         var items = all.Skip((page - 1) * size).Take(size).ToList();
@@ -234,11 +234,15 @@ public sealed class SqlServerFacturaRepository(SagrisaDbContext db) : IFacturaRe
         if (conn.State != ConnectionState.Open)
             await conn.OpenAsync(cancellationToken);
 
-        var hasPendSv = await ObjectExistsAsync(conn, "dbo.SAGListadoFacturasSV", null, cancellationToken);
-        var hasPendGt = await ObjectExistsAsync(conn, "dbo.SAGListadoFacturasGT", null, cancellationToken);
-        var saldosTable = await ResolveTableAsync(conn, cancellationToken, "dbo.SAGSaldosFacturasSV", "dbo.SAGSaldosFacturas");
-        var histSvTable = await ResolveTableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp", "dbo.SAGDetalleFacturasSV");
-        var histGtTable = await ResolveTableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp_GT", "dbo.SAGDetalleFacturasGT");
+        var (includeSv, includeGt) = ResolveCountryScope(codCliente, codClientesCsv, numFactura);
+
+        var hasPendSv = includeSv && await ObjectExistsAsync(conn, "dbo.SAGListadoFacturasSV", null, cancellationToken);
+        var hasPendGt = includeGt && await ObjectExistsAsync(conn, "dbo.SAGListadoFacturasGT", null, cancellationToken);
+        var saldosTable = includeSv
+            ? await ResolveTableAsync(conn, cancellationToken, "dbo.SAGSaldosFacturasSV", "dbo.SAGSaldosFacturas")
+            : (await ObjectExistsAsync(conn, "dbo.SAGSaldosFacturas", null, cancellationToken) ? "dbo.SAGSaldosFacturas" : null);
+        var histSvTable = includeSv ? await ResolveTableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp", "dbo.SAGDetalleFacturasSV") : null;
+        var histGtTable = includeGt ? await ResolveTableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp_GT", "dbo.SAGDetalleFacturasGT") : null;
 
         if (!hasPendSv && !hasPendGt && saldosTable is null && histSvTable is null && histGtTable is null)
             return await db.Facturas.AsNoTracking().OrderByDescending(x => x.FechaEmision).ToListAsync(cancellationToken);
@@ -247,32 +251,105 @@ public sealed class SqlServerFacturaRepository(SagrisaDbContext db) : IFacturaRe
         var histWhere = BuildWhereClause("h.CodCliente", "h.Documento", codCliente, codClientesCsv, numFactura, histCutoff);
         var topClause = maxHistPerCountry.HasValue ? $"TOP ({maxHistPerCountry.Value}) " : string.Empty;
 
-        var parts = new List<string>(5);
+        var pendParts = new List<string>(3);
         if (hasPendSv)
-            parts.Add(BuildPendingSelectSql("dbo.SAGListadoFacturasSV", 1, pendWhere));
+            pendParts.Add(BuildPendingSelectSql("dbo.SAGListadoFacturasSV", 1, pendWhere));
 
         if (hasPendGt)
-            parts.Add(BuildPendingSelectSql("dbo.SAGListadoFacturasGT", 2, pendWhere));
+            pendParts.Add(BuildPendingSelectSql("dbo.SAGListadoFacturasGT", 2, pendWhere));
 
         if (saldosTable is not null)
-            parts.Add(BuildPendingSelectSql(saldosTable, 3, $"{pendWhere} AND ISNULL(f.Saldo, 0) > 0"));
+            pendParts.Add(BuildPendingSelectSql(saldosTable, 3, $"{pendWhere} AND ISNULL(f.Saldo, 0) > 0"));
 
+        var histParts = new List<string>(2);
         if (histSvTable is not null)
-            parts.Add(BuildHistorySelectSql(histSvTable, 4, "hist_sv", topClause, histWhere, maxHistPerCountry));
+            histParts.Add(BuildHistorySelectSql(histSvTable, 4, "hist_sv", topClause, histWhere, maxHistPerCountry));
 
         if (histGtTable is not null)
-            parts.Add(BuildHistorySelectSql(histGtTable, 5, "hist_gt", topClause, histWhere, maxHistPerCountry));
+            histParts.Add(BuildHistorySelectSql(histGtTable, 5, "hist_gt", topClause, histWhere, maxHistPerCountry));
 
+        var bestByNum = new Dictionary<string, (int Prio, Factura Item)>(StringComparer.OrdinalIgnoreCase);
+        var now = DateTime.UtcNow;
+
+        if (pendParts.Count > 0)
+        {
+            await ExecuteFacturaUnionAsync(conn, pendParts, bestByNum, now, codCliente, codClientesCsv, numFactura, null, commandTimeoutSeconds: 20, cancellationToken);
+        }
+
+        if (histParts.Count > 0)
+        {
+            if (pendParts.Count > 0)
+            {
+                try
+                {
+                    await ExecuteFacturaUnionAsync(conn, histParts, bestByNum, now, codCliente, codClientesCsv, numFactura, histCutoff, commandTimeoutSeconds: 18, cancellationToken);
+                }
+                catch (DbException)
+                {
+                    // Si el historial ERP excede el tiempo al consultar decenas de clientes, priorizar facturas pendientes sin fallar con 500.
+                }
+            }
+            else
+            {
+                await ExecuteFacturaUnionAsync(conn, histParts, bestByNum, now, codCliente, codClientesCsv, numFactura, histCutoff, commandTimeoutSeconds: 30, cancellationToken);
+            }
+        }
+
+        return bestByNum.Values
+            .Select(x => x.Item)
+            .OrderByDescending(x => x.FechaEmision)
+            .ToList();
+    }
+
+    private static (bool IncludeSv, bool IncludeGt) ResolveCountryScope(string? codCliente, string? codClientesCsv, string? numFactura)
+    {
+        if (!string.IsNullOrWhiteSpace(numFactura))
+            return (true, true);
+
+        if (!string.IsNullOrWhiteSpace(codCliente))
+        {
+            var c = codCliente.Trim();
+            if (c.StartsWith("SV", StringComparison.OrdinalIgnoreCase)) return (true, false);
+            if (c.StartsWith("GT", StringComparison.OrdinalIgnoreCase)) return (false, true);
+            return (true, true);
+        }
+
+        if (!string.IsNullOrWhiteSpace(codClientesCsv))
+        {
+            var codes = codClientesCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (codes.Length > 0)
+            {
+                var allSv = codes.All(c => c.StartsWith("SV", StringComparison.OrdinalIgnoreCase));
+                if (allSv) return (true, false);
+                var allGt = codes.All(c => c.StartsWith("GT", StringComparison.OrdinalIgnoreCase));
+                if (allGt) return (false, true);
+            }
+        }
+
+        return (true, true);
+    }
+
+    private static async Task ExecuteFacturaUnionAsync(
+        DbConnection conn,
+        List<string> parts,
+        Dictionary<string, (int Prio, Factura Item)> bestByNum,
+        DateTime now,
+        string? codCliente,
+        string? codClientesCsv,
+        string? numFactura,
+        DateTime? histCutoff,
+        int commandTimeoutSeconds,
+        CancellationToken cancellationToken)
+    {
         using var cmd = conn.CreateCommand();
+        cmd.CommandTimeout = commandTimeoutSeconds;
         cmd.CommandText = string.Join("\nUNION ALL\n", parts);
         if (!string.IsNullOrWhiteSpace(codCliente)) AddParam(cmd, "@cli", codCliente);
         if (!string.IsNullOrWhiteSpace(codClientesCsv)) AddParam(cmd, "@csv", codClientesCsv);
         if (!string.IsNullOrWhiteSpace(numFactura)) AddParam(cmd, "@num", numFactura);
         if (histCutoff.HasValue) AddParam(cmd, "@cutoff", histCutoff.Value);
 
-        var bestByNum = new Dictionary<string, (int Prio, Factura Item)>(StringComparer.OrdinalIgnoreCase);
         using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-        var now = DateTime.UtcNow;
         while (await reader.ReadAsync(cancellationToken))
         {
             var prio = reader.GetInt32(0);
@@ -303,11 +380,6 @@ public sealed class SqlServerFacturaRepository(SagrisaDbContext db) : IFacturaRe
                 CreatedAt = now
             });
         }
-
-        return bestByNum.Values
-            .Select(x => x.Item)
-            .OrderByDescending(x => x.FechaEmision)
-            .ToList();
     }
 
     private static string BuildWhereClause(

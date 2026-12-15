@@ -9,14 +9,48 @@ namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 
 public sealed class SqlServerClienteRepository(SagrisaDbContext db) : IClienteRepository
 {
+    private static readonly TimeSpan NativeClientesCacheTtl = TimeSpan.FromMinutes(2);
+    private static readonly SemaphoreSlim NativeClientesLock = new(1, 1);
+    private static (string ScopeKey, DateTime ExpiresAtUtc, IReadOnlyList<Cliente> Items)? _nativeClientesCache;
+
     public async Task<IReadOnlyCollection<Cliente>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
     {
-        var query = await ObtenerQueryAsync(cancellationToken);
-        return await query.OrderBy(x => x.NomCliente).ToListAsync(cancellationToken);
+        var native = await TryGetNativeClientesAsync(cancellationToken);
+        if (native is not null)
+            return native;
+
+        return await db.Clientes.AsNoTracking().OrderBy(x => x.NomCliente).ToListAsync(cancellationToken);
     }
 
     public async Task<PagedResult<Cliente>> ObtenerPaginadoAsync(int pageNumber, int pageSize, string? vendedor, string? query, CancellationToken cancellationToken = default)
     {
+        var native = await TryGetNativeClientesAsync(cancellationToken);
+        if (native is not null)
+        {
+            IEnumerable<Cliente> filtered = native;
+            if (!string.IsNullOrWhiteSpace(vendedor))
+            {
+                var vend = vendedor.Trim();
+                filtered = filtered.Where(x => string.Equals(x.Vendedor, vend, StringComparison.OrdinalIgnoreCase));
+            }
+            if (!string.IsNullOrWhiteSpace(query))
+            {
+                var value = query.Trim();
+                filtered = filtered.Where(x =>
+                    x.NomCliente.Contains(value, StringComparison.OrdinalIgnoreCase) ||
+                    x.CodCliente.Contains(value, StringComparison.OrdinalIgnoreCase) ||
+                    (x.Ciudad?.Contains(value, StringComparison.OrdinalIgnoreCase) ?? false));
+            }
+            var matched = filtered.ToList();
+            return new PagedResult<Cliente>
+            {
+                Items = matched.Skip((pageNumber - 1) * pageSize).Take(pageSize).ToList(),
+                PageNumber = pageNumber,
+                PageSize = pageSize,
+                TotalCount = matched.Count
+            };
+        }
+
         var source = await ObtenerQueryAsync(cancellationToken);
         if (!string.IsNullOrWhiteSpace(vendedor))
             source = source.Where(x => x.Vendedor == vendedor.Trim());
@@ -47,14 +81,24 @@ public sealed class SqlServerClienteRepository(SagrisaDbContext db) : IClienteRe
 
     public async Task<Cliente?> ObtenerPorCodigoAsync(string codigo, CancellationToken cancellationToken = default)
     {
+        var code = codigo.Trim();
+        var native = await TryGetNativeClientesAsync(cancellationToken);
+        if (native is not null)
+            return native.FirstOrDefault(x => string.Equals(x.CodCliente, code, StringComparison.OrdinalIgnoreCase));
+
         var source = await ObtenerQueryAsync(cancellationToken);
-        return await source.FirstOrDefaultAsync(x => x.CodCliente == codigo.Trim(), cancellationToken);
+        return await source.FirstOrDefaultAsync(x => x.CodCliente == code, cancellationToken);
     }
 
     public async Task<IReadOnlyCollection<Cliente>> ObtenerPorVendedorAsync(string codVendedor, CancellationToken cancellationToken = default)
     {
+        var vend = codVendedor.Trim();
+        var native = await TryGetNativeClientesAsync(cancellationToken);
+        if (native is not null)
+            return native.Where(x => string.Equals(x.Vendedor, vend, StringComparison.OrdinalIgnoreCase)).ToList();
+
         var source = await ObtenerQueryAsync(cancellationToken);
-        return await source.Where(x => x.Vendedor == codVendedor.Trim())
+        return await source.Where(x => x.Vendedor == vend)
             .OrderBy(x => x.NomCliente)
             .ToListAsync(cancellationToken);
     }
@@ -78,7 +122,55 @@ public sealed class SqlServerClienteRepository(SagrisaDbContext db) : IClienteRe
         cliente.TotalDeuda = Math.Max(0, cliente.TotalDeuda - montoPagado);
         cliente.SaldoCredito = cliente.MontoCredito - cliente.TotalDeuda;
         await db.SaveChangesAsync(cancellationToken);
+        _nativeClientesCache = null;
         return true;
+    }
+
+    private async Task<IReadOnlyList<Cliente>?> TryGetNativeClientesAsync(CancellationToken cancellationToken)
+    {
+        if (!db.Database.IsSqlServer())
+            return null;
+
+        var conn = db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+            await conn.OpenAsync(cancellationToken);
+
+        var scopeKey = $"{conn.DataSource}|{conn.Database}";
+        var now = DateTime.UtcNow;
+        var cached = _nativeClientesCache;
+        if (cached is not null && cached.Value.ScopeKey == scopeKey && cached.Value.ExpiresAtUtc > now)
+            return cached.Value.Items;
+
+        await NativeClientesLock.WaitAsync(cancellationToken);
+        try
+        {
+            now = DateTime.UtcNow;
+            cached = _nativeClientesCache;
+            if (cached is not null && cached.Value.ScopeKey == scopeKey && cached.Value.ExpiresAtUtc > now)
+                return cached.Value.Items;
+
+            var svSource = await ResolveTableAsync(conn, cancellationToken, "dbo.TClientes", "dbo.ClientesSV");
+            var gtSource = await ResolveTableAsync(conn, cancellationToken, "dbo.TClientesGT", "dbo.ClientesGT");
+            if (svSource is null && gtSource is null)
+                return null;
+
+            var parts = new List<string>(2);
+            if (svSource is not null) parts.Add(BuildNativeClienteSelectSql(svSource, "LPrecios"));
+            if (gtSource is not null) parts.Add(BuildNativeClienteSelectSql(gtSource, "Lprecios"));
+
+            var sql = string.Join("\nUNION ALL\n", parts);
+            var items = await db.Clientes.FromSqlRaw(sql)
+                .AsNoTracking()
+                .OrderBy(x => x.NomCliente)
+                .ToListAsync(cancellationToken);
+
+            _nativeClientesCache = (scopeKey, DateTime.UtcNow.Add(NativeClientesCacheTtl), items);
+            return items;
+        }
+        finally
+        {
+            NativeClientesLock.Release();
+        }
     }
 
     private async Task<IQueryable<Cliente>> ObtenerQueryAsync(CancellationToken cancellationToken)
