@@ -133,8 +133,17 @@ GROUP BY RTRIM(ISNULL(Vendedor, '')), RTRIM(ISNULL(DIVISION, '')), ANO, MES;";
             }
         }
 
-        // 3. Cobros Regionales: dbo.SAGCobrosRegional1 (degradación controlada si la vista tiene referencias externas rotas)
-        if (await TableExistsAsync(connection, "dbo.SAGCobrosRegional1", cancellationToken))
+        // 3. Cobros por país (SV: dbo.SAGCobros, GT: dbo.SAGCobrosGT) para evitar dbo.SAGCobrosRegional1 (que falla por dbo.SAGCobrosHN)
+        var hasSvCobros = await TableExistsAsync(connection, "dbo.SAGCobros", cancellationToken);
+        var hasGtCobros = await TableExistsAsync(connection, "dbo.SAGCobrosGT", cancellationToken);
+
+        if (hasSvCobros)
+            await LoadCobrosByCountryViewAsync(connection, "dbo.SAGCobros", "SV", "USD", ano, mesInicio, mesFin, singleSeller, filterSet, cobros, cancellationToken);
+
+        if (hasGtCobros)
+            await LoadCobrosByCountryViewAsync(connection, "dbo.SAGCobrosGT", "GT", "GTQ", ano, mesInicio, mesFin, singleSeller, filterSet, cobros, cancellationToken);
+
+        if (!hasSvCobros && !hasGtCobros && await TableExistsAsync(connection, "dbo.SAGCobrosRegional1", cancellationToken))
         {
             try
             {
@@ -179,6 +188,63 @@ GROUP BY RTRIM(ISNULL(Pais, 'GT')), RTRIM(ISNULL(IDVENDOR, '')), [YEAR], NUMMES;
         }
 
         return new RendimientoRealResultado(ventas, cobros);
+    }
+
+    private async Task LoadCobrosByCountryViewAsync(
+        System.Data.Common.DbConnection connection,
+        string viewName,
+        string paisCode,
+        string moneda,
+        int ano,
+        int mesInicio,
+        int mesFin,
+        string? singleSeller,
+        HashSet<string>? filterSet,
+        List<CobroMetaMensual> cobros,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var sellerClause = singleSeller is not null ? " AND RTRIM(IDVENDOR) = @SingleSeller" : string.Empty;
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = $@"
+SELECT RTRIM(ISNULL(IDVENDOR, '')) AS CodVendedor,
+       TRY_CONVERT(int, RTRIM(CONVERT(varchar(20), [YEAR]))) AS Ano,
+       TRY_CONVERT(int, RTRIM(CONVERT(varchar(20), NUMMES))) AS Mes,
+       SUM(ISNULL(TotalCobrado, 0)) AS Cobros,
+       SUM(ISNULL(COBRARA, 0)) AS PresupuestoCobros
+FROM {viewName}
+WHERE TRY_CONVERT(int, RTRIM(CONVERT(varchar(20), [YEAR]))) = @Ano
+  AND TRY_CONVERT(int, RTRIM(CONVERT(varchar(20), NUMMES))) BETWEEN @MesInicio AND @MesFin{sellerClause}
+GROUP BY RTRIM(ISNULL(IDVENDOR, '')),
+         TRY_CONVERT(int, RTRIM(CONVERT(varchar(20), [YEAR]))),
+         TRY_CONVERT(int, RTRIM(CONVERT(varchar(20), NUMMES)));";
+            AddParam(cmd, "@Ano", ano);
+            AddParam(cmd, "@MesInicio", mesInicio);
+            AddParam(cmd, "@MesFin", mesFin);
+            if (singleSeller is not null) AddParam(cmd, "@SingleSeller", singleSeller);
+
+            using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var seller = reader.GetString(0).Trim();
+                if (filterSet is not null && !filterSet.Contains(seller)) continue;
+                var rowYear = reader.IsDBNull(1) ? ano : reader.GetInt32(1);
+                var rowMonth = reader.IsDBNull(2) ? mesInicio : reader.GetInt32(2);
+                cobros.Add(new CobroMetaMensual(
+                    paisCode,
+                    moneda,
+                    seller,
+                    rowYear,
+                    rowMonth,
+                    Convert.ToDecimal(reader.GetValue(3)),
+                    Convert.ToDecimal(reader.GetValue(4))));
+            }
+        }
+        catch (DbException ex)
+        {
+            logger?.LogWarning(ex, "{ViewName} no pudo consultarse; se continúa sin esa fuente de cobros.", viewName);
+        }
     }
 
     private static string MapDivisionCode(string? raw)
