@@ -7,6 +7,15 @@ namespace Sagrisa.Application.Interfaces.Repositories
     {
         Task<IReadOnlyCollection<Pedido>> ObtenerTodosAsync(CancellationToken cancellationToken = default);
         Task<PagedResult<Pedido>> ObtenerPaginadoAsync(int pageNumber, int pageSize, string? codVendedor, string? codCliente, CancellationToken cancellationToken = default);
+        Task<PagedResult<Pedido>?> ObtenerPaginadoAlcanceAsync(
+            int pageNumber,
+            int pageSize,
+            IReadOnlyCollection<string>? codVendedores,
+            string? codCliente,
+            string? query,
+            IReadOnlyCollection<string>? matchedClientCodes,
+            CancellationToken cancellationToken = default)
+            => Task.FromResult<PagedResult<Pedido>?>(null);
         Task<Pedido?> ObtenerPorNumeroAsync(string numero, CancellationToken cancellationToken = default);
         Task<Pedido?> ObtenerPorIdAsync(Guid id, CancellationToken cancellationToken = default);
         Task<Pedido> CrearAsync(Pedido pedido, CancellationToken cancellationToken = default);

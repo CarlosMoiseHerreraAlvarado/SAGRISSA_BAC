@@ -192,6 +192,52 @@ public class PedidoService : IPedidoService
 
     public async Task<ApiResponse<PagedResult<PedidoEncabezadoDto>>> ObtenerPaginadoParaUsuarioAsync(PaginationFilter filter, string? rol, string? dui, Guid? userId, string? codVendedor, string? codCliente, CancellationToken cancellationToken = default, string? division = null)
     {
+        var page = Math.Max(1, filter.PageNumber);
+        var size = Math.Clamp(filter.PageSize, 1, 500);
+        var scope = await ResolveOrderScopeAsync(rol, dui, userId, codVendedor, codCliente, division, cancellationToken);
+        if (!scope.IsAllowed || scope.SellerCodes is { Count: 0 })
+        {
+            return ApiResponse<PagedResult<PedidoEncabezadoDto>>.Ok(new PagedResult<PedidoEncabezadoDto>
+            {
+                Items = [],
+                PageNumber = page,
+                PageSize = size,
+                TotalCount = 0
+            });
+        }
+
+        var clienteNames = await ObtenerMapaNombresClientesAsync(cancellationToken);
+        List<string>? matchedClientCodes = null;
+        if (!string.IsNullOrWhiteSpace(filter.Query))
+        {
+            var qTrim = filter.Query.Trim();
+            matchedClientCodes = clienteNames
+                .Where(kvp => kvp.Value.Contains(qTrim, StringComparison.OrdinalIgnoreCase))
+                .Select(kvp => kvp.Key)
+                .Take(50)
+                .ToList();
+        }
+
+        var sqlPaged = await _pedidoRepository.ObtenerPaginadoAlcanceAsync(
+            page,
+            size,
+            scope.SellerCodes,
+            scope.CustomerCode,
+            filter.Query,
+            matchedClientCodes,
+            cancellationToken);
+
+        if (sqlPaged is not null)
+        {
+            return ApiResponse<PagedResult<PedidoEncabezadoDto>>.Ok(new PagedResult<PedidoEncabezadoDto>
+            {
+                Items = sqlPaged.Items.Select(p => MapToEncabezadoDto(p, ObtenerNombreCliente(clienteNames, p.CodCliente))).ToList(),
+                PageNumber = sqlPaged.PageNumber,
+                PageSize = sqlPaged.PageSize,
+                TotalCount = sqlPaged.TotalCount
+            });
+        }
+
         var pedidos = await ObtenerAlcanceAsync(rol, dui, userId, codVendedor, division, cancellationToken);
         if (Sagrisa.Application.Common.DivisionScopeHelper.IsGlobalPrivileged(rol) ||
             Sagrisa.Application.Common.DivisionScopeHelper.IsDivisionManager(rol))
@@ -201,8 +247,6 @@ public class PedidoService : IPedidoService
             if (!string.IsNullOrWhiteSpace(codCliente))
                 pedidos = pedidos.Where(x => string.Equals(x.CodCliente, codCliente.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
         }
-
-        var clienteNames = await ObtenerMapaNombresClientesAsync(cancellationToken);
 
         if (!string.IsNullOrWhiteSpace(filter.Query))
         {
@@ -214,8 +258,6 @@ public class PedidoService : IPedidoService
                 || x.Estatus.Contains(value, StringComparison.OrdinalIgnoreCase)).ToList();
         }
 
-        var page = Math.Max(1, filter.PageNumber);
-        var size = Math.Clamp(filter.PageSize, 1, 500);
         var list = pedidos.OrderByDescending(x => x.FechaPedido).ToList();
         return ApiResponse<PagedResult<PedidoEncabezadoDto>>.Ok(new PagedResult<PedidoEncabezadoDto>
         {
@@ -236,12 +278,91 @@ public class PedidoService : IPedidoService
             pedido = await _pedidoRepository.ObtenerPorIdAsync(orderGuid, cancellationToken);
         }
         if (pedido is null) return ApiResponse<PedidoDetalladoResponseDto>.Fail($"Pedido '{numero}' no encontrado.");
-        var allowed = await ObtenerAlcanceAsync(rol, dui, userId, codVendedor, division, cancellationToken);
-        if (!allowed.Any(x => IsSameOrder(x, pedido)))
+        if (!await IsOrderInUserScopeAsync(pedido, rol, dui, userId, codVendedor, division, cancellationToken))
             return ApiResponse<PedidoDetalladoResponseDto>.Fail("El pedido no pertenece al alcance del usuario.");
 
         var cliente = await _clienteRepository.ObtenerPorCodigoAsync(pedido.CodCliente, cancellationToken);
         return ApiResponse<PedidoDetalladoResponseDto>.Ok(MapToDetalladoResponseDto(pedido, cliente?.NomCliente));
+    }
+
+    private sealed record OrderScope(bool IsAllowed, IReadOnlyCollection<string>? SellerCodes, string? CustomerCode);
+
+    private async Task<OrderScope> ResolveOrderScopeAsync(
+        string? rol,
+        string? dui,
+        Guid? userId,
+        string? codVendedor,
+        string? codCliente,
+        string? division,
+        CancellationToken cancellationToken)
+    {
+        if (Sagrisa.Application.Common.DivisionScopeHelper.IsGlobalPrivileged(rol))
+        {
+            return new OrderScope(
+                true,
+                string.IsNullOrWhiteSpace(codVendedor) ? null : [codVendedor.Trim()],
+                string.IsNullOrWhiteSpace(codCliente) ? null : codCliente.Trim());
+        }
+
+        if (Sagrisa.Application.Common.DivisionScopeHelper.IsDivisionManager(rol))
+        {
+            if (_usuarioRepository is null) return new OrderScope(false, null, null);
+            var users = await _usuarioRepository.ObtenerTodosAsync(cancellationToken);
+            var sellers = Sagrisa.Application.Common.DivisionScopeHelper.GetManagerSellerCodes(users, division, dui);
+            IReadOnlyCollection<string> scopedSellers = string.IsNullOrWhiteSpace(codVendedor)
+                ? sellers.ToList()
+                : (sellers.Contains(codVendedor.Trim()) ? [codVendedor.Trim()] : []);
+            return new OrderScope(true, scopedSellers, string.IsNullOrWhiteSpace(codCliente) ? null : codCliente.Trim());
+        }
+
+        if (string.Equals(rol, "Cliente", StringComparison.OrdinalIgnoreCase))
+        {
+            var cliente = (await _clienteRepository.ObtenerTodosAsync(cancellationToken))
+                .FirstOrDefault(x => string.Equals(x.Dui, dui, StringComparison.OrdinalIgnoreCase) || (userId.HasValue && x.ProfileId == userId));
+            return cliente is null
+                ? new OrderScope(false, null, null)
+                : new OrderScope(true, null, cliente.CodCliente.Trim());
+        }
+
+        if (string.Equals(rol, "Vendedor", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.IsNullOrWhiteSpace(codVendedor)
+                ? new OrderScope(false, null, null)
+                : new OrderScope(true, [codVendedor.Trim()], null);
+        }
+
+        if (string.Equals(rol, "Supervisor", StringComparison.OrdinalIgnoreCase) && _usuarioRepository is not null)
+        {
+            var users = await _usuarioRepository.ObtenerTodosAsync(cancellationToken);
+            var sellers = Sagrisa.Application.Common.DivisionScopeHelper.GetSupervisorSellerCodes(users, dui);
+            return new OrderScope(true, sellers.ToList(), null);
+        }
+
+        return new OrderScope(false, null, null);
+    }
+
+    private async Task<bool> IsOrderInUserScopeAsync(
+        Pedido pedido,
+        string? rol,
+        string? dui,
+        Guid? userId,
+        string? codVendedor,
+        string? division,
+        CancellationToken cancellationToken)
+    {
+        var scope = await ResolveOrderScopeAsync(rol, dui, userId, codVendedor, null, division, cancellationToken);
+        if (!scope.IsAllowed)
+            return false;
+
+        if (scope.SellerCodes is not null &&
+            !scope.SellerCodes.Any(s => string.Equals(s, pedido.CodVendedor?.Trim(), StringComparison.OrdinalIgnoreCase)))
+            return false;
+
+        if (!string.IsNullOrWhiteSpace(scope.CustomerCode) &&
+            !string.Equals(scope.CustomerCode, pedido.CodCliente?.Trim(), StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        return true;
     }
 
     private static bool IsSameOrder(Pedido a, Pedido b)

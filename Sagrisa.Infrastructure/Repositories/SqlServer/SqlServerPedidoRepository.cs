@@ -41,25 +41,73 @@ public sealed class SqlServerPedidoRepository(
 
     public async Task<PagedResult<Pedido>> ObtenerPaginadoAsync(int pageNumber, int pageSize, string? codVendedor, string? codCliente, CancellationToken cancellationToken = default)
     {
+        var sellers = string.IsNullOrWhiteSpace(codVendedor) ? null : new[] { codVendedor.Trim() };
+        return (await ObtenerPaginadoAlcanceAsync(pageNumber, pageSize, sellers, codCliente, null, null, cancellationToken))!;
+    }
+
+    public async Task<PagedResult<Pedido>?> ObtenerPaginadoAlcanceAsync(
+        int pageNumber,
+        int pageSize,
+        IReadOnlyCollection<string>? codVendedores,
+        string? codCliente,
+        string? query,
+        IReadOnlyCollection<string>? matchedClientCodes,
+        CancellationToken cancellationToken = default)
+    {
         var page = Math.Max(1, pageNumber);
         var size = Math.Clamp(pageSize, 1, 500);
+        var sellerList = codVendedores?
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Select(x => x.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (codVendedores is not null && (sellerList is null || sellerList.Count == 0))
+            return new PagedResult<Pedido> { Items = [], PageNumber = page, PageSize = size, TotalCount = 0 };
 
         if (!db.Database.IsSqlServer())
         {
             var source = db.Pedidos.AsNoTracking();
-            if (!string.IsNullOrWhiteSpace(codVendedor)) source = source.Where(x => x.CodVendedor == codVendedor.Trim());
-            if (!string.IsNullOrWhiteSpace(codCliente)) source = source.Where(x => x.CodCliente == codCliente.Trim());
+            if (sellerList is { Count: > 0 })
+                source = source.Where(x => sellerList.Contains(x.CodVendedor));
+            if (!string.IsNullOrWhiteSpace(codCliente))
+                source = source.Where(x => x.CodCliente == codCliente.Trim());
+            if (!string.IsNullOrWhiteSpace(query))
+            {
+                var q = query.Trim();
+                var clientMatch = matchedClientCodes?.Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x.Trim()).ToList() ?? [];
+                source = source.Where(x =>
+                    x.NumPedido.Contains(q)
+                    || x.CodCliente.Contains(q)
+                    || x.CodVendedor.Contains(q)
+                    || x.Estatus.Contains(q)
+                    || clientMatch.Contains(x.CodCliente));
+            }
+
             var totalMem = await source.CountAsync(cancellationToken);
             var itemsMem = await source.Include(x => x.Detalles).OrderByDescending(x => x.FechaPedido).Skip((page - 1) * size).Take(size).ToListAsync(cancellationToken);
             return new PagedResult<Pedido> { Items = itemsMem, PageNumber = page, PageSize = size, TotalCount = totalMem };
         }
 
         var conn = await OpenConnectionAsync(cancellationToken);
-        if (!await ObjectExistsAsync(conn, "dbo.PedidoEncabezado", cancellationToken))
+        var hasActive = await ObjectExistsAsync(conn, "dbo.PedidoEncabezado", cancellationToken);
+        var hasHistory = await CanSelectAsync(conn, "dbo.PedidoEncabezadoH", cancellationToken);
+        if (!hasActive && !hasHistory)
             return new PagedResult<Pedido> { Items = [], PageNumber = page, PageSize = size, TotalCount = 0 };
 
-        var total = await CountOrdersAsync(conn, codVendedor, codCliente, cancellationToken);
-        var items = await LoadOrdersAsync(conn, codVendedor, codCliente, null, (page - 1) * size, size, cancellationToken);
+        var offset = (page - 1) * size;
+        var (items, total) = await LoadCombinedPagedOrdersAsync(
+            conn,
+            hasActive,
+            hasHistory,
+            sellerList,
+            codCliente,
+            query,
+            matchedClientCodes,
+            offset,
+            size,
+            cancellationToken);
+
         await AttachDetallesAsync(conn, items, cancellationToken);
 
         return new PagedResult<Pedido>
@@ -80,10 +128,18 @@ public sealed class SqlServerPedidoRepository(
             return await db.Pedidos.AsNoTracking().Include(x => x.Detalles).FirstOrDefaultAsync(x => x.NumPedido == numTrim, cancellationToken);
 
         var conn = await OpenConnectionAsync(cancellationToken);
-        if (!await ObjectExistsAsync(conn, "dbo.PedidoEncabezado", cancellationToken))
+        var hasActive = await ObjectExistsAsync(conn, "dbo.PedidoEncabezado", cancellationToken);
+        var hasHistory = await CanSelectAsync(conn, "dbo.PedidoEncabezadoH", cancellationToken);
+        if (!hasActive && !hasHistory)
             return null;
 
-        var list = await LoadOrdersAsync(conn, null, null, numTrim, 0, 1, cancellationToken);
+        List<Pedido> list = [];
+        if (hasActive)
+            list = await LoadOrdersAsync(conn, null, null, numTrim, 0, 1, cancellationToken);
+
+        if (list.Count == 0 && hasHistory)
+            list = await LoadHistoryOrderByNumeroAsync(conn, numTrim, cancellationToken);
+
         if (list.Count == 0) return null;
 
         await AttachDetallesAsync(conn, list, cancellationToken);
@@ -376,30 +432,272 @@ VALUES (
         }
     }
 
-    private static async Task<int> CountOrdersAsync(
+    private static async Task<(List<Pedido> Items, int TotalCount)> LoadCombinedPagedOrdersAsync(
         System.Data.Common.DbConnection conn,
-        string? codVendedor,
+        bool hasActive,
+        bool hasHistory,
+        IReadOnlyCollection<string>? sellerList,
         string? codCliente,
+        string? query,
+        IReadOnlyCollection<string>? matchedClientCodes,
+        int offset,
+        int take,
         CancellationToken cancellationToken)
     {
-        var filters = new List<string>();
         using var cmd = conn.CreateCommand();
-        if (!string.IsNullOrWhiteSpace(codVendedor))
+        var (activeWhere, historyWhere) = BuildScopeFilterClauses(
+            cmd,
+            hasActive,
+            sellerList,
+            codCliente,
+            query,
+            matchedClientCodes);
+
+        AddParam(cmd, "@Offset", offset);
+        AddParam(cmd, "@Take", take);
+
+        var combinedSql = BuildCombinedUnionSql(hasActive, hasHistory, activeWhere, historyWhere);
+        cmd.CommandText = $@"
+WITH Combined AS (
+{combinedSql}
+)
+SELECT *, COUNT(*) OVER() AS __TotalCount
+FROM Combined
+ORDER BY FechaPedido DESC, NumPedido DESC
+OFFSET @Offset ROWS FETCH NEXT @Take ROWS ONLY;";
+
+        var list = new List<Pedido>();
+        int? totalCount = null;
+        using (var reader = await cmd.ExecuteReaderAsync(cancellationToken))
         {
-            filters.Add("RTRIM(CodVendedor) = @CodVendedor");
-            AddParam(cmd, "@CodVendedor", codVendedor.Trim());
-        }
-        if (!string.IsNullOrWhiteSpace(codCliente))
-        {
-            filters.Add("RTRIM(CodCliente) = @CodCliente");
-            AddParam(cmd, "@CodCliente", codCliente.Trim());
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                list.Add(ReadOrderHeader(reader));
+                totalCount ??= Convert.ToInt32(reader.GetValue(15));
+            }
         }
 
-        var where = filters.Count > 0 ? $" WHERE {string.Join(" AND ", filters)}" : string.Empty;
-        cmd.CommandText = $"SELECT COUNT(*) FROM dbo.PedidoEncabezado{where};";
+        if (list.Count == 0)
+        {
+            var total = offset == 0
+                ? 0
+                : await CountCombinedOrdersAsync(conn, hasActive, hasHistory, sellerList, codCliente, query, matchedClientCodes, cancellationToken);
+            return (list, total);
+        }
+
+        return (list, totalCount ?? list.Count);
+    }
+
+    private static async Task<int> CountCombinedOrdersAsync(
+        System.Data.Common.DbConnection conn,
+        bool hasActive,
+        bool hasHistory,
+        IReadOnlyCollection<string>? sellerList,
+        string? codCliente,
+        string? query,
+        IReadOnlyCollection<string>? matchedClientCodes,
+        CancellationToken cancellationToken)
+    {
+        using var cmd = conn.CreateCommand();
+        var (activeWhere, historyWhere) = BuildScopeFilterClauses(
+            cmd,
+            hasActive,
+            sellerList,
+            codCliente,
+            query,
+            matchedClientCodes);
+
+        var countQueries = new List<string>(2);
+        if (hasActive)
+            countQueries.Add($"SELECT COUNT_BIG(*) FROM dbo.PedidoEncabezado a{activeWhere}");
+        if (hasHistory)
+            countQueries.Add($"SELECT COUNT_BIG(*) FROM dbo.PedidoEncabezadoH h{historyWhere}");
+
+        cmd.CommandText = $"SELECT {string.Join(" + ", countQueries.Select(q => $"({q})"))};";
         var obj = await cmd.ExecuteScalarAsync(cancellationToken);
         return obj is null || obj == DBNull.Value ? 0 : Convert.ToInt32(obj);
     }
+
+    private static async Task<List<Pedido>> LoadHistoryOrderByNumeroAsync(
+        System.Data.Common.DbConnection conn,
+        string numPedido,
+        CancellationToken cancellationToken)
+    {
+        if (!decimal.TryParse(numPedido.Trim(), NumberStyles.Number, CultureInfo.InvariantCulture, out var numDec))
+            return [];
+
+        using var cmd = conn.CreateCommand();
+        AddParam(cmd, "@NumPedido", numDec);
+        cmd.CommandText = BuildHistorySelectSql(" WHERE h.NumPedido = @NumPedido", topOne: true);
+
+        var list = new List<Pedido>(1);
+        using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            list.Add(ReadOrderHeader(reader));
+
+        return list;
+    }
+
+    private static string BuildCombinedUnionSql(bool hasActive, bool hasHistory, string activeWhere, string historyWhere)
+    {
+        var branches = new List<string>(2);
+        if (hasActive)
+            branches.Add(BuildActiveSelectSql(activeWhere));
+        if (hasHistory)
+            branches.Add(BuildHistorySelectSql(historyWhere, topOne: false));
+        return string.Join("\nUNION ALL\n", branches);
+    }
+
+    private static string BuildActiveSelectSql(string whereClause) => $@"
+SELECT
+    a.NumPedido,
+    RTRIM(ISNULL(a.CodCliente, '')) AS CodCliente,
+    RTRIM(ISNULL(a.CodVendedor, '')) AS CodVendedor,
+    RTRIM(ISNULL(a.Tpago, 'Contado')) AS Tpago,
+    ISNULL(a.FechaPedido, ISNULL(a.FechHoraInsert, GETDATE())) AS FechaPedido,
+    a.FechaEntrega,
+    ISNULL(a.PlazoEntregaPedido, 2) AS PlazoEntregaPedido,
+    RTRIM(ISNULL(a.Observacion, '')) AS Observacion,
+    ISNULL(a.TotalPedido, 0) AS TotalPedido,
+    RTRIM(ISNULL(a.Pais, 'EL SALVADOR')) AS Pais,
+    RTRIM(ISNULL(a.IdDireccion, '')) AS IdDireccion,
+    ISNULL(a.FechHoraInsert, ISNULL(a.FechaPedido, GETDATE())) AS FechHoraInsert,
+    RTRIM(ISNULL(a.Origen, 'MOV')) AS Origen,
+    RTRIM(ISNULL(a.estatus, 'Ap')) AS estatus,
+    RTRIM(ISNULL(a.NumFactura, '')) AS NumFactura
+FROM dbo.PedidoEncabezado a{whereClause}";
+
+    private static string BuildHistorySelectSql(string whereClause, bool topOne)
+    {
+        var topSql = topOne ? "TOP (1) " : string.Empty;
+        var orderSql = topOne ? "\nORDER BY ISNULL(h.FechaPedido, h.FechHoraInsert) DESC, h.NumPedido DESC;" : string.Empty;
+        return $@"
+SELECT {topSql}
+    h.NumPedido,
+    RTRIM(ISNULL(h.CodCliente, '')) AS CodCliente,
+    RTRIM(ISNULL(h.CodVendedor, '')) AS CodVendedor,
+    RTRIM(ISNULL(h.Tpago, 'Contado')) AS Tpago,
+    ISNULL(h.FechaPedido, ISNULL(h.FechHoraInsert, GETDATE())) AS FechaPedido,
+    h.FechaEntrega,
+    ISNULL(h.PlazoEntregaPedido, 2) AS PlazoEntregaPedido,
+    RTRIM(ISNULL(h.Observacion, '')) AS Observacion,
+    ISNULL(h.TotalPedido, 0) AS TotalPedido,
+    RTRIM(ISNULL(h.Pais, 'EL SALVADOR')) AS Pais,
+    RTRIM(ISNULL(h.IdDireccion, '')) AS IdDireccion,
+    ISNULL(h.FechHoraInsert, ISNULL(h.FechaPedido, GETDATE())) AS FechHoraInsert,
+    RTRIM(ISNULL(h.Origen, 'MOV')) AS Origen,
+    CASE
+        WHEN UPPER(RTRIM(ISNULL(h.estatus, ''))) IN ('F', 'P', 'NU', '') THEN 'NU'
+        ELSE RTRIM(h.estatus)
+    END AS estatus,
+    RTRIM(ISNULL(h.NumFacturas, '')) AS NumFactura
+FROM dbo.PedidoEncabezadoH h{whereClause}{orderSql}";
+    }
+
+    private static (string ActiveWhere, string HistoryWhere) BuildScopeFilterClauses(
+        System.Data.Common.DbCommand cmd,
+        bool hasActive,
+        IReadOnlyCollection<string>? sellerList,
+        string? codCliente,
+        string? query,
+        IReadOnlyCollection<string>? matchedClientCodes)
+    {
+        var sharedTemplates = new List<string>();
+
+        if (sellerList is { Count: > 0 })
+        {
+            if (sellerList.Count == 1)
+            {
+                AddParam(cmd, "@v0", sellerList.First());
+                sharedTemplates.Add("{0}CodVendedor = @v0");
+            }
+            else
+            {
+                var sellerParams = new List<string>(sellerList.Count);
+                var idx = 0;
+                foreach (var s in sellerList)
+                {
+                    var pName = $"@v{idx++}";
+                    sellerParams.Add(pName);
+                    AddParam(cmd, pName, s);
+                }
+                sharedTemplates.Add($"{{0}}CodVendedor IN ({string.Join(", ", sellerParams)})");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(codCliente))
+        {
+            AddParam(cmd, "@CodCliente", codCliente.Trim());
+            sharedTemplates.Add("{0}CodCliente = @CodCliente");
+        }
+
+        var activeFilters = sharedTemplates.Select(t => string.Format(CultureInfo.InvariantCulture, t, "a.")).ToList();
+        var historyFilters = sharedTemplates.Select(t => string.Format(CultureInfo.InvariantCulture, t, "h.")).ToList();
+
+        if (!string.IsNullOrWhiteSpace(query))
+        {
+            var qTrim = query.Trim();
+            AddParam(cmd, "@qPattern", $"%{EscapeLike(qTrim)}%");
+
+            var mcList = (matchedClientCodes ?? [])
+                .Where(c => !string.IsNullOrWhiteSpace(c))
+                .Select(c => c.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(50)
+                .ToList();
+
+            var mcParams = new List<string>(mcList.Count);
+            for (var i = 0; i < mcList.Count; i++)
+            {
+                var pName = $"@mc{i}";
+                mcParams.Add(pName);
+                AddParam(cmd, pName, mcList[i]);
+            }
+
+            static string BuildQueryOr(string alias, string invoiceCol, List<string> mcParamNames, string? statusPredicate)
+            {
+                var parts = new List<string>
+                {
+                    $"CAST({alias}NumPedido AS varchar(40)) LIKE @qPattern ESCAPE '\\'",
+                    $"{alias}CodCliente LIKE @qPattern ESCAPE '\\'",
+                    $"{alias}CodVendedor LIKE @qPattern ESCAPE '\\'",
+                    $"{alias}{invoiceCol} LIKE @qPattern ESCAPE '\\'"
+                };
+                if (mcParamNames.Count > 0)
+                    parts.Add($"{alias}CodCliente IN ({string.Join(", ", mcParamNames)})");
+                if (!string.IsNullOrWhiteSpace(statusPredicate))
+                    parts.Add(statusPredicate);
+                return $"({string.Join(" OR ", parts)})";
+            }
+
+            var (activeStatusPred, historyStatusPred) = BuildStatusSearchPredicates(qTrim);
+            activeFilters.Add(BuildQueryOr("a.", "NumFactura", mcParams, activeStatusPred));
+            historyFilters.Add(BuildQueryOr("h.", "NumFacturas", mcParams, historyStatusPred));
+        }
+
+        if (hasActive)
+            historyFilters.Add("NOT EXISTS (SELECT 1 FROM dbo.PedidoEncabezado pe WHERE pe.NumPedido = h.NumPedido)");
+
+        var activeWhere = activeFilters.Count > 0 ? $" WHERE {string.Join(" AND ", activeFilters)}" : string.Empty;
+        var historyWhere = historyFilters.Count > 0 ? $" WHERE {string.Join(" AND ", historyFilters)}" : string.Empty;
+        return (activeWhere, historyWhere);
+    }
+
+    private static (string? ActivePredicate, string? HistoryPredicate) BuildStatusSearchPredicates(string query)
+    {
+        if ("pendiente".Contains(query, StringComparison.OrdinalIgnoreCase) || "pending".Contains(query, StringComparison.OrdinalIgnoreCase))
+            return ("UPPER(RTRIM(ISNULL(a.estatus, ''))) IN ('PE', 'PENDIENTE', 'PENDING')", "UPPER(RTRIM(ISNULL(h.estatus, ''))) IN ('PE', 'PENDIENTE', 'PENDING')");
+        if ("rechazado".Contains(query, StringComparison.OrdinalIgnoreCase) || "rejected".Contains(query, StringComparison.OrdinalIgnoreCase) || "anulado".Contains(query, StringComparison.OrdinalIgnoreCase))
+            return ("UPPER(RTRIM(ISNULL(a.estatus, ''))) IN ('RE', 'RECHAZADO', 'REJECTED', 'ANULADO')", "UPPER(RTRIM(ISNULL(h.estatus, ''))) IN ('RE', 'RECHAZADO', 'REJECTED', 'ANULADO')");
+        if ("procesado".Contains(query, StringComparison.OrdinalIgnoreCase) || "facturado".Contains(query, StringComparison.OrdinalIgnoreCase))
+            return ("UPPER(RTRIM(ISNULL(a.estatus, ''))) IN ('NU', 'PROCESADO', 'PROCESADO_ERP', 'FACTURADO', 'F', 'P')", "UPPER(RTRIM(ISNULL(h.estatus, ''))) IN ('NU', 'PROCESADO', 'PROCESADO_ERP', 'FACTURADO', 'F', 'P', '')");
+        if ("aprobado".Contains(query, StringComparison.OrdinalIgnoreCase) || "approved".Contains(query, StringComparison.OrdinalIgnoreCase))
+            return ("UPPER(RTRIM(ISNULL(a.estatus, ''))) IN ('AP', 'AC', 'APROBADO', 'APPROVED', '')", "UPPER(RTRIM(ISNULL(h.estatus, ''))) IN ('AP', 'AC', 'APROBADO', 'APPROVED')");
+        return (null, null);
+    }
+
+    private static string EscapeLike(string value)
+        => value.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_").Replace("[", "\\[");
 
     private static async Task<List<Pedido>> LoadOrdersAsync(
         System.Data.Common.DbConnection conn,
@@ -415,12 +713,12 @@ VALUES (
 
         if (!string.IsNullOrWhiteSpace(codVendedor))
         {
-            filters.Add("RTRIM(CodVendedor) = @CodVendedor");
+            filters.Add("CodVendedor = @CodVendedor");
             AddParam(cmd, "@CodVendedor", codVendedor.Trim());
         }
         if (!string.IsNullOrWhiteSpace(codCliente))
         {
-            filters.Add("RTRIM(CodCliente) = @CodCliente");
+            filters.Add("CodCliente = @CodCliente");
             AddParam(cmd, "@CodCliente", codCliente.Trim());
         }
         if (!string.IsNullOrWhiteSpace(numPedido))
@@ -464,38 +762,43 @@ ORDER BY ISNULL(FechaPedido, FechHoraInsert) DESC, NumPedido DESC{paging};";
         var list = new List<Pedido>();
         using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-        {
-            var numStr = Convert.ToDecimal(reader.GetValue(0)).ToString("0", CultureInfo.InvariantCulture);
-            var estatusRaw = reader.GetString(13);
-            var fechaPedido = reader.GetDateTime(4);
-            var fechInsert = reader.GetDateTime(11);
-
-            list.Add(new Pedido
-            {
-                Id = CreateDeterministicGuid($"sagrisa-pedido:{numStr}"),
-                NumPedido = numStr,
-                CodCliente = reader.GetString(1),
-                CodVendedor = reader.GetString(2),
-                Tpago = reader.GetString(3),
-                FechaPedido = fechaPedido,
-                FechaEntrega = reader.IsDBNull(5) ? null : reader.GetDateTime(5),
-                PlazoEntregaPedido = Convert.ToInt32(reader.GetValue(6)),
-                Observacion = reader.GetString(7),
-                TotalPedido = Convert.ToDecimal(reader.GetValue(8)),
-                Pais = NormalizarPaisNativo(reader.GetString(9), reader.GetString(1), reader.GetString(2)),
-                DireccionEntrega = reader.GetString(10),
-                FechHoraInsert = fechInsert,
-                Origen = reader.GetString(12),
-                Estatus = MapFromNativeEstatusLabel(estatusRaw),
-                Status = MapOrderStatus(estatusRaw),
-                NumFactura = reader.GetString(14),
-                CreatedAt = fechInsert,
-                UpdatedAt = fechInsert,
-                Detalles = []
-            });
-        }
+            list.Add(ReadOrderHeader(reader));
 
         return list;
+    }
+
+    private static Pedido ReadOrderHeader(System.Data.Common.DbDataReader reader)
+    {
+        var numStr = Convert.ToDecimal(reader.GetValue(0)).ToString("0", CultureInfo.InvariantCulture);
+        var codCliente = reader.GetString(1);
+        var codVendedor = reader.GetString(2);
+        var fechaPedido = reader.GetDateTime(4);
+        var fechInsert = reader.GetDateTime(11);
+        var estatusRaw = reader.GetString(13);
+
+        return new Pedido
+        {
+            Id = CreateDeterministicGuid($"sagrisa-pedido:{numStr}"),
+            NumPedido = numStr,
+            CodCliente = codCliente,
+            CodVendedor = codVendedor,
+            Tpago = reader.GetString(3),
+            FechaPedido = fechaPedido,
+            FechaEntrega = reader.IsDBNull(5) ? null : reader.GetDateTime(5),
+            PlazoEntregaPedido = Convert.ToInt32(reader.GetValue(6)),
+            Observacion = reader.GetString(7),
+            TotalPedido = Convert.ToDecimal(reader.GetValue(8)),
+            Pais = NormalizarPaisNativo(reader.GetString(9), codCliente, codVendedor),
+            DireccionEntrega = reader.GetString(10),
+            FechHoraInsert = fechInsert,
+            Origen = reader.GetString(12),
+            Estatus = MapFromNativeEstatusLabel(estatusRaw),
+            Status = MapOrderStatus(estatusRaw),
+            NumFactura = reader.GetString(14),
+            CreatedAt = fechInsert,
+            UpdatedAt = fechInsert,
+            Detalles = []
+        };
     }
 
     private static async Task AttachDetallesAsync(
@@ -503,30 +806,62 @@ ORDER BY ISNULL(FechaPedido, FechHoraInsert) DESC, NumPedido DESC{paging};";
         List<Pedido> orders,
         CancellationToken cancellationToken)
     {
-        if (orders.Count == 0 || !await ObjectExistsAsync(conn, "dbo.PedidoDetalle", cancellationToken))
+        if (orders.Count == 0)
             return;
 
-        var byNumber = orders
+        if (await ObjectExistsAsync(conn, "dbo.PedidoDetalle", cancellationToken))
+            await LoadDetallesFromTableAsync(conn, "dbo.PedidoDetalle", orders, numericKey: false, cancellationToken);
+
+        var missing = orders.Where(o => o.Detalles.Count == 0).ToList();
+        if (missing.Count > 0 && await CanSelectAsync(conn, "dbo.PedidoDetalleH", cancellationToken))
+            await LoadDetallesFromTableAsync(conn, "dbo.PedidoDetalleH", missing, numericKey: true, cancellationToken);
+    }
+
+    private static async Task LoadDetallesFromTableAsync(
+        System.Data.Common.DbConnection conn,
+        string tableName,
+        List<Pedido> targetOrders,
+        bool numericKey,
+        CancellationToken cancellationToken)
+    {
+        var byNumber = targetOrders
             .GroupBy(x => x.NumPedido, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
         var numbers = byNumber.Keys.ToList();
 
-        // Consultar en bloques de 100 para no exceder límites de parámetros SQL
-        for (var i = 0; i < numbers.Count; i += 100)
+        // Consultar en bloques de 500 (margen amplio bajo el límite de 2,100 parámetros en SQL Server)
+        for (var i = 0; i < numbers.Count; i += 500)
         {
-            var chunk = numbers.Skip(i).Take(100).ToList();
+            var chunk = numbers.Skip(i).Take(500).ToList();
             using var cmd = conn.CreateCommand();
             var paramNames = new List<string>(chunk.Count);
             for (var j = 0; j < chunk.Count; j++)
             {
                 var pName = $"@n{j}";
-                paramNames.Add(pName);
-                AddParam(cmd, pName, chunk[j]);
+                if (numericKey)
+                {
+                    if (!decimal.TryParse(chunk[j], NumberStyles.Number, CultureInfo.InvariantCulture, out var numDec))
+                        continue;
+                    paramNames.Add(pName);
+                    AddParam(cmd, pName, numDec);
+                }
+                else
+                {
+                    paramNames.Add(pName);
+                    AddParam(cmd, pName, chunk[j]);
+                }
             }
+
+            if (paramNames.Count == 0)
+                continue;
+
+            var numFilter = numericKey
+                ? $"NumPedido IN ({string.Join(", ", paramNames)})"
+                : $"RTRIM(NumPedido) IN ({string.Join(", ", paramNames)})";
 
             cmd.CommandText = $@"
 SELECT
-    RTRIM(ISNULL(NumPedido, '')) AS NumPedido,
+    NumPedido,
     RTRIM(ISNULL(CodCliente, '')) AS CodCliente,
     RTRIM(ISNULL(CodProducto, '')) AS CodProducto,
     RTRIM(ISNULL(NomProducto, '')) AS NomProducto,
@@ -537,14 +872,18 @@ SELECT
     RTRIM(ISNULL(CodVendedor, '')) AS CodVendedor,
     RTRIM(ISNULL(Bodega, '')) AS Bodega,
     RTRIM(ISNULL(Origen, 'MOV')) AS Origen
-FROM dbo.PedidoDetalle
-WHERE RTRIM(NumPedido) IN ({string.Join(", ", paramNames)});";
+FROM {tableName}
+WHERE {numFilter};";
 
             using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
             int seq = 0;
             while (await reader.ReadAsync(cancellationToken))
             {
-                var num = reader.GetString(0);
+                if (reader.IsDBNull(0)) continue;
+                var num = numericKey
+                    ? Convert.ToDecimal(reader.GetValue(0)).ToString("0", CultureInfo.InvariantCulture)
+                    : (Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture) ?? string.Empty).Trim();
+
                 if (!byNumber.TryGetValue(num, out var parents)) continue;
                 seq++;
                 var codCliente = reader.GetString(1);
@@ -651,11 +990,18 @@ WHERE RTRIM(NumPedido) IN ({string.Join(", ", paramNames)});";
         System.Data.Common.DbTransaction? tx = null)
         => SqlObjectMetadataCache.ExistsAsync(conn, objectName, null, cancellationToken, tx);
 
+    private static Task<bool> CanSelectAsync(
+        System.Data.Common.DbConnection conn,
+        string objectName,
+        CancellationToken cancellationToken,
+        System.Data.Common.DbTransaction? tx = null)
+        => SqlObjectMetadataCache.CanSelectAsync(conn, objectName, cancellationToken, tx);
+
     private static OrderStatus MapOrderStatus(string? estatus) => (estatus ?? string.Empty).Trim().ToLowerInvariant() switch
     {
         "ap" or "aprobado" or "approved" or "ac" => OrderStatus.Approved,
         "re" or "rechazado" or "rejected" or "anulado" => OrderStatus.Rejected,
-        "nu" or "procesado" or "procesado_erp" or "facturado" => OrderStatus.Fulfilled,
+        "nu" or "procesado" or "procesado_erp" or "facturado" or "f" or "p" => OrderStatus.Fulfilled,
         "pe" or "pendiente" or "pending" => OrderStatus.PendingApproval,
         _ => OrderStatus.Approved
     };
@@ -664,7 +1010,7 @@ WHERE RTRIM(NumPedido) IN ({string.Join(", ", paramNames)});";
     {
         "pe" or "pendiente" or "pending" => "Pendiente",
         "re" or "rechazado" or "rejected" or "anulado" => "Rechazado",
-        "nu" or "procesado" or "procesado_erp" or "facturado" => "Procesado",
+        "nu" or "procesado" or "procesado_erp" or "facturado" or "f" or "p" => "Procesado",
         _ => "Aprobado"
     };
 

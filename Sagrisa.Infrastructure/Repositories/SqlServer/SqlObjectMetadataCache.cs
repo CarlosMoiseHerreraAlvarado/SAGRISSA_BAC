@@ -10,6 +10,8 @@ namespace Sagrisa.Infrastructure.Repositories.SqlServer;
 internal static class SqlObjectMetadataCache
 {
     private static readonly ConcurrentDictionary<string, bool> Cache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, DateTime> DeniedCooldowns = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly TimeSpan DeniedCooldownWindow = TimeSpan.FromSeconds(15);
 
     public static async Task<bool> ExistsAsync(
         DbConnection conn,
@@ -78,5 +80,44 @@ internal static class SqlObjectMetadataCache
         return exists;
     }
 
-    public static void Clear() => Cache.Clear();
+    public static async Task<bool> CanSelectAsync(
+        DbConnection conn,
+        string objectName,
+        CancellationToken cancellationToken,
+        DbTransaction? tx = null)
+    {
+        var key = $"SEL|{conn.DataSource}|{conn.Database}|{objectName.Trim()}";
+        if (Cache.TryGetValue(key, out var cachedAllowed) && cachedAllowed)
+            return true;
+
+        if (DeniedCooldowns.TryGetValue(key, out var retryAtUtc) && DateTime.UtcNow < retryAtUtc)
+            return false;
+
+        using var cmd = conn.CreateCommand();
+        if (tx is not null) cmd.Transaction = tx;
+        cmd.CommandText = "SELECT CASE WHEN OBJECT_ID(@name) IS NOT NULL AND HAS_PERMS_BY_NAME(@name, 'OBJECT', 'SELECT') = 1 THEN 1 ELSE 0 END";
+
+        var pName = cmd.CreateParameter();
+        pName.ParameterName = "@name";
+        pName.Value = objectName;
+        cmd.Parameters.Add(pName);
+
+        var obj = await cmd.ExecuteScalarAsync(cancellationToken);
+        var canSelect = obj != null && Convert.ToInt32(obj) == 1;
+        if (canSelect)
+        {
+            DeniedCooldowns.TryRemove(key, out _);
+            Cache[key] = true;
+            return true;
+        }
+
+        DeniedCooldowns[key] = DateTime.UtcNow.Add(DeniedCooldownWindow);
+        return false;
+    }
+
+    public static void Clear()
+    {
+        Cache.Clear();
+        DeniedCooldowns.Clear();
+    }
 }

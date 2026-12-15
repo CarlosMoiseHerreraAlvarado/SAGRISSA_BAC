@@ -159,6 +159,51 @@ namespace Sagrisa.Infrastructure.Repositories
             });
         }
 
+        public Task<PagedResult<Pedido>?> ObtenerPaginadoAlcanceAsync(
+            int pageNumber,
+            int pageSize,
+            IReadOnlyCollection<string>? codVendedores,
+            string? codCliente,
+            string? query,
+            IReadOnlyCollection<string>? matchedClientCodes,
+            CancellationToken cancellationToken = default)
+        {
+            var queryable = _pedidos.AsEnumerable();
+
+            if (codVendedores is not null)
+            {
+                var set = codVendedores.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                queryable = queryable.Where(p => !string.IsNullOrWhiteSpace(p.CodVendedor) && set.Contains(p.CodVendedor));
+            }
+
+            if (!string.IsNullOrWhiteSpace(codCliente))
+            {
+                var cli = codCliente.Trim();
+                queryable = queryable.Where(p => string.Equals(p.CodCliente, cli, StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (!string.IsNullOrWhiteSpace(query))
+            {
+                var q = query.Trim();
+                var clientSet = matchedClientCodes?.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                queryable = queryable.Where(p =>
+                    p.NumPedido.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || p.CodCliente.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || p.CodVendedor.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || p.Estatus.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || (clientSet is not null && clientSet.Contains(p.CodCliente)));
+            }
+
+            var list = queryable.OrderByDescending(p => p.FechaPedido).ToList();
+            return Task.FromResult<PagedResult<Pedido>?>(new PagedResult<Pedido>
+            {
+                Items = list.Skip((pageNumber - 1) * pageSize).Take(pageSize).ToList(),
+                PageNumber = pageNumber,
+                PageSize = pageSize,
+                TotalCount = list.Count
+            });
+        }
+
         public Task<Pedido?> ObtenerPorNumeroAsync(string numero, CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(numero)) return Task.FromResult<Pedido?>(null);

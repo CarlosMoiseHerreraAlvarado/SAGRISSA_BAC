@@ -1,7 +1,9 @@
 using Moq;
+using Sagrisa.Application.DTOs.Common;
 using Sagrisa.Application.DTOs.Pedidos;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Application.Services;
+using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
 using Sagrisa.Domain.Enums;
 
@@ -397,6 +399,89 @@ namespace Sagrisa.UnitTests.Services
 
             Assert.False(result.Success);
             Assert.Contains("no pertenece al alcance", result.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public async Task ObtenerPaginadoParaUsuarioAsync_CuandoRepositorioRetornaPaginadoSql_UsaAlcanceSqlYRetornaNombresCliente()
+        {
+            var pedidoHistorico = new Pedido
+            {
+                Id = Guid.NewGuid(),
+                NumPedido = "117710",
+                CodCliente = "SVC0069",
+                CodVendedor = "SVWLOBO",
+                FechaPedido = new DateTime(2026, 12, 15, 9, 47, 18, DateTimeKind.Utc),
+                TotalPedido = 8086.40m,
+                Estatus = "Procesado",
+                Status = OrderStatus.Fulfilled,
+                Detalles =
+                [
+                    new PedidoDetalle { Id = Guid.NewGuid(), NumPedido = "117710", CodProducto = "SKU-1", NomProducto = "Producto H", Cantidad = 2, PrecioUnitario = 10m, PrecioTotal = 20m }
+                ]
+            };
+
+            _clienteRepoMock.Setup(r => r.ObtenerTodosAsync(It.IsAny<CancellationToken>()))
+                .ReturnsAsync([new Cliente { CodCliente = "SVC0069", NomCliente = "CLIENTE HISTORICO S.A." }]);
+            _pedidoRepoMock.Setup(r => r.ObtenerPaginadoAlcanceAsync(
+                    1,
+                    200,
+                    It.Is<IReadOnlyCollection<string>?>(s => s != null && s.Contains("SVWLOBO")),
+                    null,
+                    null,
+                    null,
+                    It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new PagedResult<Pedido>
+                {
+                    Items = [pedidoHistorico],
+                    PageNumber = 1,
+                    PageSize = 200,
+                    TotalCount = 14694
+                });
+
+            var result = await _pedidoService.ObtenerPaginadoParaUsuarioAsync(
+                new PaginationFilter(1, 200),
+                "Vendedor",
+                "04008570-7",
+                null,
+                "SVWLOBO",
+                null,
+                CancellationToken.None);
+
+            Assert.True(result.Success);
+            Assert.NotNull(result.Data);
+            Assert.Equal(14694, result.Data!.TotalCount);
+            var item = Assert.Single(result.Data.Items);
+            Assert.Equal("117710", item.NumPedido);
+            Assert.Equal("CLIENTE HISTORICO S.A.", item.NomCliente);
+            Assert.Equal("Procesado", item.Estatus);
+            Assert.Equal(1, item.CantidadItems);
+            _pedidoRepoMock.Verify(r => r.ObtenerTodosAsync(It.IsAny<CancellationToken>()), Times.Never);
+        }
+
+        [Fact]
+        public async Task ObtenerPorNumeroParaUsuarioAsync_CuandoPedidoHistoricoNoEstaEnObtenerTodos_PermiteAccesoAlVendedor()
+        {
+            var pedidoHistorico = new Pedido
+            {
+                Id = Guid.NewGuid(),
+                NumPedido = "117710",
+                CodCliente = "SVC0069",
+                CodVendedor = "SVWLOBO",
+                Estatus = "Procesado",
+                Status = OrderStatus.Fulfilled
+            };
+
+            _pedidoRepoMock.Setup(r => r.ObtenerPorNumeroAsync("117710", It.IsAny<CancellationToken>())).ReturnsAsync(pedidoHistorico);
+            _pedidoRepoMock.Setup(r => r.ObtenerTodosAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
+            _clienteRepoMock.Setup(r => r.ObtenerPorCodigoAsync("SVC0069", It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new Cliente { CodCliente = "SVC0069", NomCliente = "CLIENTE HISTORICO S.A." });
+
+            var result = await _pedidoService.ObtenerPorNumeroParaUsuarioAsync("117710", "Vendedor", "04008570-7", null, "SVWLOBO", CancellationToken.None);
+
+            Assert.True(result.Success);
+            Assert.NotNull(result.Data);
+            Assert.Equal("117710", result.Data!.Encabezado.NumPedido);
+            Assert.Equal("Procesado", result.Data.Encabezado.Estatus);
         }
     }
 }
