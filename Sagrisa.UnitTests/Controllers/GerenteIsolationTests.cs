@@ -218,4 +218,70 @@ public sealed class GerenteIsolationTests
         Assert.False(string.IsNullOrWhiteSpace(auth!.Roles));
         Assert.DoesNotContain("Promotor", auth.Roles!, StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public async Task ManagementController_ApprovalDecision_GerenteMismaDivisionApruebaPedidoConIdEnriquecidoYOtraDivisionRecibeForbid()
+    {
+        var pwaId = Guid.NewGuid();
+        var deterministicId = Guid.NewGuid();
+        var enrichedOrder = new Pedido
+        {
+            Id = pwaId,
+            NumPedido = "230090",
+            CodCliente = "CLI-VET",
+            CodVendedor = "VEND-VET",
+            Estatus = "Pendiente",
+            Status = OrderStatus.PendingApproval
+        };
+        var listOrder = new Pedido
+        {
+            Id = deterministicId,
+            NumPedido = "230090",
+            CodCliente = "CLI-VET",
+            CodVendedor = "VEND-VET",
+            Estatus = "Pendiente",
+            Status = OrderStatus.PendingApproval
+        };
+
+        var pedidoRepo = new Mock<IPedidoRepository>();
+        pedidoRepo.Setup(x => x.ObtenerPorNumeroAsync("230090", It.IsAny<CancellationToken>())).ReturnsAsync(enrichedOrder);
+        pedidoRepo.Setup(x => x.ObtenerTodosAsync(It.IsAny<CancellationToken>())).ReturnsAsync([listOrder]);
+        pedidoRepo.Setup(x => x.ActualizarEstadoAsync("230090", "Aprobado", null, It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+
+        var usuarioRepo = new Mock<IUsuarioRepository>();
+        usuarioRepo.Setup(x => x.ObtenerTodosAsync(It.IsAny<CancellationToken>())).ReturnsAsync(SampleUsers);
+
+        var vetManagerCtrl = new ManagementController(
+            pedidoRepo.Object,
+            usuarioRepo.Object,
+            Mock.Of<IClienteRepository>(),
+            Mock.Of<IFacturaRepository>(),
+            Mock.Of<ICobroRepository>(),
+            Mock.Of<IAprobacionRepository>(),
+            Mock.Of<IAuditEventRepository>(),
+            Mock.Of<IMetaRepository>())
+        {
+            ControllerContext = CreateManagerContext("Veterinaria", "80000002-2")
+        };
+
+        var okResult = await vetManagerCtrl.ApprovalDecision("230090", new ApprovalDecisionRequest { Decision = "approve" }, CancellationToken.None);
+        Assert.IsType<OkObjectResult>(okResult);
+
+        var agriManagerCtrl = new ManagementController(
+            pedidoRepo.Object,
+            usuarioRepo.Object,
+            Mock.Of<IClienteRepository>(),
+            Mock.Of<IFacturaRepository>(),
+            Mock.Of<ICobroRepository>(),
+            Mock.Of<IAprobacionRepository>(),
+            Mock.Of<IAuditEventRepository>(),
+            Mock.Of<IMetaRepository>())
+        {
+            ControllerContext = CreateManagerContext("Agrícola", "80000001-1")
+        };
+
+        var forbidResult = await agriManagerCtrl.ApprovalDecision("230090", new ApprovalDecisionRequest { Decision = "approve" }, CancellationToken.None);
+        Assert.IsType<ForbidResult>(forbidResult);
+    }
 }

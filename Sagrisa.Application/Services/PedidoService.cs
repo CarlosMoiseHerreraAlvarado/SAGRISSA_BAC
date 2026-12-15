@@ -229,15 +229,27 @@ public class PedidoService : IPedidoService
     public async Task<ApiResponse<PedidoDetalladoResponseDto>> ObtenerPorNumeroParaUsuarioAsync(string numero, string? rol, string? dui, Guid? userId, string? codVendedor, CancellationToken cancellationToken = default, string? division = null)
     {
         if (string.IsNullOrWhiteSpace(numero)) return ApiResponse<PedidoDetalladoResponseDto>.Fail("El número de pedido es obligatorio.");
-        var pedido = await _pedidoRepository.ObtenerPorNumeroAsync(numero.Trim(), cancellationToken);
+        var numTrim = numero.Trim();
+        var pedido = await _pedidoRepository.ObtenerPorNumeroAsync(numTrim, cancellationToken);
+        if (pedido is null && Guid.TryParse(numTrim, out var orderGuid))
+        {
+            pedido = await _pedidoRepository.ObtenerPorIdAsync(orderGuid, cancellationToken);
+        }
         if (pedido is null) return ApiResponse<PedidoDetalladoResponseDto>.Fail($"Pedido '{numero}' no encontrado.");
         var allowed = await ObtenerAlcanceAsync(rol, dui, userId, codVendedor, division, cancellationToken);
-        if (!allowed.Any(x => x.Id == pedido.Id))
+        if (!allowed.Any(x => IsSameOrder(x, pedido)))
             return ApiResponse<PedidoDetalladoResponseDto>.Fail("El pedido no pertenece al alcance del usuario.");
 
         var cliente = await _clienteRepository.ObtenerPorCodigoAsync(pedido.CodCliente, cancellationToken);
         return ApiResponse<PedidoDetalladoResponseDto>.Ok(MapToDetalladoResponseDto(pedido, cliente?.NomCliente));
     }
+
+    private static bool IsSameOrder(Pedido a, Pedido b)
+        => a.Id == b.Id ||
+           (!string.IsNullOrWhiteSpace(a.NumPedido) &&
+            string.Equals(a.NumPedido.Trim(), b.NumPedido?.Trim(), StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(a.CodCliente.Trim(), b.CodCliente?.Trim(), StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(a.CodVendedor.Trim(), b.CodVendedor?.Trim(), StringComparison.OrdinalIgnoreCase));
 
     private async Task<IReadOnlyCollection<Pedido>> ObtenerAlcanceAsync(string? rol, string? dui, Guid? userId, string? codVendedor, string? division, CancellationToken cancellationToken)
     {

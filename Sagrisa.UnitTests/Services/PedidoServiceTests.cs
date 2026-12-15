@@ -340,5 +340,63 @@ namespace Sagrisa.UnitTests.Services
             Assert.NotNull(result.Data);
             Assert.Equal("SVC7320", result.Data!.Encabezado.CodCliente);
         }
+
+        [Fact]
+        public async Task ObtenerPorNumeroParaUsuarioAsync_CuandoIdEsEnriquecidoDesdeMetadataStore_PermiteAccesoPorAlcanceYNumPedido()
+        {
+            var pwaOrderId = Guid.NewGuid();
+            var deterministicId = Guid.NewGuid();
+            var pedidoEnriquecido = new Pedido
+            {
+                Id = pwaOrderId,
+                NumPedido = "230088",
+                CodCliente = "SVC0069",
+                CodVendedor = "SVAPORTILLO",
+                Detalles =
+                [
+                    new PedidoDetalle { Id = Guid.NewGuid(), OrderId = pwaOrderId, NumPedido = "230088", CodProducto = "AMEEC0047", NomProducto = "STICKERS", Cantidad = 2, PrecioUnitario = 0.12m, PrecioTotal = 0.24m }
+                ]
+            };
+            var pedidoEnListado = new Pedido
+            {
+                Id = deterministicId,
+                NumPedido = "230088",
+                CodCliente = "SVC0069",
+                CodVendedor = "SVAPORTILLO"
+            };
+
+            _pedidoRepoMock.Setup(r => r.ObtenerPorNumeroAsync("230088", It.IsAny<CancellationToken>())).ReturnsAsync(pedidoEnriquecido);
+            _pedidoRepoMock.Setup(r => r.ObtenerTodosAsync(It.IsAny<CancellationToken>())).ReturnsAsync([pedidoEnListado]);
+            _clienteRepoMock.Setup(r => r.ObtenerPorCodigoAsync("SVC0069", It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new Cliente { CodCliente = "SVC0069", NomCliente = "PEDRO JUAN ALVAREZ LOPEZ" });
+
+            var result = await _pedidoService.ObtenerPorNumeroParaUsuarioAsync("230088", "Vendedor", "04548275-0", null, "SVAPORTILLO", CancellationToken.None);
+
+            Assert.True(result.Success);
+            Assert.NotNull(result.Data);
+            Assert.Equal("230088", result.Data!.Encabezado.NumPedido);
+            Assert.Equal(pwaOrderId, result.Data.Encabezado.Id);
+            Assert.Equal(pwaOrderId, result.Data.Detalle[0].OrderId);
+        }
+
+        [Fact]
+        public async Task ObtenerPorNumeroParaUsuarioAsync_CuandoPedidoPerteneceAOtroVendedor_RetornaFail()
+        {
+            var pedidoAjeno = new Pedido
+            {
+                Id = Guid.NewGuid(),
+                NumPedido = "230088",
+                CodCliente = "SVC0069",
+                CodVendedor = "SVAPORTILLO"
+            };
+
+            _pedidoRepoMock.Setup(r => r.ObtenerPorNumeroAsync("230088", It.IsAny<CancellationToken>())).ReturnsAsync(pedidoAjeno);
+            _pedidoRepoMock.Setup(r => r.ObtenerTodosAsync(It.IsAny<CancellationToken>())).ReturnsAsync([pedidoAjeno]);
+
+            var result = await _pedidoService.ObtenerPorNumeroParaUsuarioAsync("230088", "Vendedor", "99999999-9", null, "OTROVENDEDOR", CancellationToken.None);
+
+            Assert.False(result.Success);
+            Assert.Contains("no pertenece al alcance", result.Message, StringComparison.OrdinalIgnoreCase);
+        }
     }
 }

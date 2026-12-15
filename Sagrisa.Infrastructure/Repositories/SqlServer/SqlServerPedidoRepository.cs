@@ -103,7 +103,7 @@ public sealed class SqlServerPedidoRepository(
             var found = await ObtenerPorNumeroAsync(numRef, cancellationToken);
             if (found is not null)
             {
-                found.Id = id;
+                SyncOrderId(found, id);
                 return found;
             }
         }
@@ -140,7 +140,7 @@ public sealed class SqlServerPedidoRepository(
                 var existingOrder = await ObtenerPorNumeroAsync(existingRef, cancellationToken);
                 if (existingOrder is not null)
                 {
-                    existingOrder.Id = pedido.Id;
+                    SyncOrderId(existingOrder, pedido.Id);
                     return existingOrder;
                 }
             }
@@ -155,12 +155,13 @@ public sealed class SqlServerPedidoRepository(
                 await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
                 var dbTx = transaction.GetDbTransaction();
 
-                // Verificación de inventario directa sobre tabla nativa dbo.SAGMovilExistencias
-                if (await ObjectExistsAsync(conn, "dbo.SAGMovilExistencias", cancellationToken, dbTx))
+                // Verificación de inventario directa sobre tablas/vistas nativas de existencias
+                var stockTables = await ResolveStockTablesAsync(conn, dbTx, pedido.Pais, cancellationToken);
+                if (stockTables.Count > 0)
                 {
                     foreach (var detalle in pedido.Detalles)
                     {
-                        var stock = await ReadNativeStockAsync(conn, dbTx, detalle.CodProducto, cancellationToken);
+                        var stock = await ReadNativeStockAsync(conn, dbTx, stockTables, detalle.CodProducto, cancellationToken);
                         if (stock.HasValue && detalle.Cantidad > stock.Value)
                         {
                             throw new InvalidOperationException($"Inventario insuficiente al confirmar el producto '{detalle.NomProducto}'. Disponible: {stock.Value}.");
@@ -583,22 +584,53 @@ WHERE RTRIM(NumPedido) IN ({string.Join(", ", paramNames)});";
     {
         var meta = await metadataStore.GetOrderMetadataAsync(pedido.NumPedido, cancellationToken);
         if (meta is null) return;
-        if (meta.OrderId != Guid.Empty) pedido.Id = meta.OrderId;
+        if (meta.OrderId != Guid.Empty) SyncOrderId(pedido, meta.OrderId);
         pedido.Latitud = meta.Latitud;
         pedido.Longitud = meta.Longitud;
         if (!string.IsNullOrWhiteSpace(meta.DireccionEntrega))
             pedido.DireccionEntrega = meta.DireccionEntrega;
     }
 
+    private static void SyncOrderId(Pedido pedido, Guid orderId)
+    {
+        if (orderId == Guid.Empty) return;
+        pedido.Id = orderId;
+        foreach (var detalle in pedido.Detalles)
+            detalle.OrderId = orderId;
+    }
+
+    private static async Task<IReadOnlyList<string>> ResolveStockTablesAsync(
+        System.Data.Common.DbConnection conn,
+        System.Data.Common.DbTransaction dbTx,
+        string? pais,
+        CancellationToken cancellationToken)
+    {
+        if (await ObjectExistsAsync(conn, "dbo.SAGMovilExistencias", cancellationToken, dbTx))
+            return ["dbo.SAGMovilExistencias"];
+
+        var isGt = string.Equals(pais?.Trim(), "GUATEMALA", StringComparison.OrdinalIgnoreCase);
+        var preferred = isGt ? "dbo.SAGMovilExistenciasGT" : "dbo.SAGMovilExistenciasSV";
+        var secondary = isGt ? "dbo.SAGMovilExistenciasSV" : "dbo.SAGMovilExistenciasGT";
+
+        var list = new List<string>(2);
+        if (await ObjectExistsAsync(conn, preferred, cancellationToken, dbTx))
+            list.Add(preferred);
+        else if (await ObjectExistsAsync(conn, secondary, cancellationToken, dbTx))
+            list.Add(secondary);
+        return list;
+    }
+
     private static async Task<decimal?> ReadNativeStockAsync(
         System.Data.Common.DbConnection conn,
         System.Data.Common.DbTransaction dbTx,
+        IReadOnlyList<string> stockTables,
         string codProducto,
         CancellationToken cancellationToken)
     {
         using var cmd = conn.CreateCommand();
         cmd.Transaction = dbTx;
-        cmd.CommandText = "SELECT SUM(ISNULL(Existencia, 0)) FROM dbo.SAGMovilExistencias WHERE RTRIM(CodProducto) = @Cod;";
+        var unions = stockTables.Select(t => $"SELECT ISNULL(Existencia, 0) AS Existencia FROM {t} WHERE RTRIM(LTRIM(CodProducto)) = @Cod");
+        cmd.CommandText = $"SELECT SUM(Existencia) FROM ({string.Join(" UNION ALL ", unions)}) AS s;";
         AddParam(cmd, "@Cod", codProducto.Trim());
         var obj = await cmd.ExecuteScalarAsync(cancellationToken);
         return obj is null || obj == DBNull.Value ? null : Convert.ToDecimal(obj);

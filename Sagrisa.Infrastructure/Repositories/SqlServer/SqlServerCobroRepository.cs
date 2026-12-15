@@ -335,10 +335,19 @@ public sealed class SqlServerCobroRepository(
         };
 
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE dbo.CalenReportCobros SET Estado = @Estado WHERE RTRIM(Correlativo) = @Corr;";
+        cmd.CommandText = @"
+UPDATE dbo.CalenReportCobros SET Estado = @Estado WHERE RTRIM(Correlativo) = @Corr;
+DECLARE @cobroRows int = @@ROWCOUNT;
+IF OBJECT_ID('dbo.CalenReportFacturas', 'U') IS NOT NULL
+   AND HAS_PERMS_BY_NAME('dbo.CalenReportFacturas', 'OBJECT', 'UPDATE') = 1
+BEGIN
+    UPDATE dbo.CalenReportFacturas SET Estado = @Estado WHERE RTRIM(Correlativo) = @Corr;
+END
+SELECT @cobroRows;";
         AddParam(cmd, "@Estado", nativeEstado);
         AddParam(cmd, "@Corr", corr.Trim());
-        var rows = await cmd.ExecuteNonQueryAsync(cancellationToken);
+        var result = await cmd.ExecuteScalarAsync(cancellationToken);
+        var rows = result is null || result == DBNull.Value ? 0 : Convert.ToInt32(result);
         return rows > 0;
     }
 
@@ -381,6 +390,7 @@ public sealed class SqlServerCobroRepository(
         CancellationToken cancellationToken)
     {
         var hasFacturas = await ObjectExistsAsync(conn, "dbo.CalenReportFacturas", cancellationToken);
+        var hasEvidencia = await ObjectExistsAsync(conn, "dbo.CalenlEvidenciaCobrosFactura", cancellationToken);
         var filters = new List<string>();
         using var cmd = conn.CreateCommand();
 
@@ -402,6 +412,23 @@ public sealed class SqlServerCobroRepository(
 
         var where = filters.Count > 0 ? $" WHERE {string.Join(" AND ", filters)}" : string.Empty;
         var topClause = top.HasValue ? $"TOP ({top.Value}) " : string.Empty;
+        var eviSelect = hasEvidencia ? "ISNULL(ev.RutaEvidencia, '')" : "''";
+        var eviApply = hasEvidencia
+            ? (hasFacturas
+                ? @"
+OUTER APPLY (
+    SELECT TOP 1 RTRIM(e.RutaEvidencia) AS RutaEvidencia
+    FROM dbo.CalenlEvidenciaCobrosFactura e
+    WHERE RTRIM(e.Correlativo) = RTRIM(c.Correlativo)
+      AND (NULLIF(RTRIM(ISNULL(f.Identificador, '')), '') IS NULL OR RTRIM(e.IdentificadorPago) = RTRIM(f.Identificador))
+) ev"
+                : @"
+OUTER APPLY (
+    SELECT TOP 1 RTRIM(e.RutaEvidencia) AS RutaEvidencia
+    FROM dbo.CalenlEvidenciaCobrosFactura e
+    WHERE RTRIM(e.Correlativo) = RTRIM(c.Correlativo)
+) ev")
+            : string.Empty;
 
         cmd.CommandText = hasFacturas
             ? $@"
@@ -415,9 +442,17 @@ SELECT {topClause}
     RTRIM(ISNULL(c.Observaciones, '')) AS Observaciones,
     RTRIM(ISNULL(f.Factura, '')) AS Factura,
     ISNULL(f.MontoAbono, 0) AS MontoAbono,
-    RTRIM(ISNULL(f.Identificador, '1')) AS Identificador
+    RTRIM(ISNULL(f.Identificador, '1')) AS Identificador,
+    RTRIM(ISNULL(f.Tipo, 'Efectivo')) AS TipoPago,
+    ISNULL(f.NCheque, 0) AS NCheque,
+    {eviSelect} AS RutaEvidencia,
+    CASE
+        WHEN DATALENGTH(c.Firma) > 0 THEN 'firmado-cliente'
+        WHEN DATALENGTH(c.FirmaVendedor) > 0 THEN 'firmado-vendedor'
+        ELSE ''
+    END AS FirmaFlag
 FROM dbo.CalenReportCobros c
-LEFT JOIN dbo.CalenReportFacturas f ON RTRIM(f.Correlativo) = RTRIM(c.Correlativo){where}
+LEFT JOIN dbo.CalenReportFacturas f ON RTRIM(f.Correlativo) = RTRIM(c.Correlativo){eviApply}{where}
 ORDER BY c.Fecha DESC, c.Correlativo DESC;"
             : $@"
 SELECT {topClause}
@@ -430,8 +465,16 @@ SELECT {topClause}
     RTRIM(ISNULL(c.Observaciones, '')) AS Observaciones,
     '' AS Factura,
     CONVERT(decimal(18,2), 0) AS Abono,
-    '1' AS Identificador
-FROM dbo.CalenReportCobros c{where}
+    '1' AS Identificador,
+    'Efectivo' AS TipoPago,
+    CONVERT(int, 0) AS NCheque,
+    {eviSelect} AS RutaEvidencia,
+    CASE
+        WHEN DATALENGTH(c.Firma) > 0 THEN 'firmado-cliente'
+        WHEN DATALENGTH(c.FirmaVendedor) > 0 THEN 'firmado-vendedor'
+        ELSE ''
+    END AS FirmaFlag
+FROM dbo.CalenReportCobros c{eviApply}{where}
 ORDER BY c.Fecha DESC, c.Correlativo DESC;";
 
         var list = new List<Cobro>();
@@ -448,11 +491,19 @@ ORDER BY c.Fecha DESC, c.Correlativo DESC;";
             var numFactura = reader.GetString(7);
             var abono = reader.IsDBNull(8) ? 0m : Convert.ToDecimal(reader.GetValue(8));
             var ident = reader.GetString(9);
+            var tipoRaw = reader.IsDBNull(10) ? string.Empty : reader.GetString(10);
+            var nCheque = reader.IsDBNull(11) ? 0 : Convert.ToInt32(reader.GetValue(11));
+            var rutaEvi = reader.IsDBNull(12) ? null : reader.GetString(12);
+            var firmaFlag = reader.IsDBNull(13) ? null : reader.GetString(13);
 
             var monto = abono > 0 ? abono : totalHeader;
             var facturaId = !string.IsNullOrWhiteSpace(numFactura)
                 ? CreateDeterministicGuid($"{numFactura}_{cli}")
                 : Guid.Empty;
+            var refParts = new List<string>(3) { corr };
+            if (!string.IsNullOrWhiteSpace(ident)) refParts.Add(ident);
+            if (nCheque > 0) refParts.Add(nCheque.ToString(CultureInfo.InvariantCulture));
+            var referencia = string.Join("|", refParts);
 
             list.Add(new Cobro
             {
@@ -462,8 +513,10 @@ ORDER BY c.Fecha DESC, c.Correlativo DESC;";
                 CodCliente = cli,
                 CodVendedor = vend,
                 Monto = monto,
-                MetodoPago = PaymentMethod.Efectivo,
-                Referencia = string.IsNullOrWhiteSpace(ident) ? corr : $"{corr}|{ident}",
+                MetodoPago = MapNativePaymentMethod(tipoRaw),
+                Referencia = referencia,
+                ComprobanteUrl = string.IsNullOrWhiteSpace(rutaEvi) ? null : rutaEvi,
+                FirmaUrl = string.IsNullOrWhiteSpace(firmaFlag) ? null : firmaFlag,
                 Status = MapNativePaymentStatus(estadoRaw),
                 Notas = obs,
                 CreatedAt = fecha
@@ -486,6 +539,13 @@ ORDER BY c.Fecha DESC, c.Correlativo DESC;";
         string objectName,
         CancellationToken cancellationToken)
         => SqlObjectMetadataCache.ExistsAsync(conn, objectName, null, cancellationToken);
+
+    private static PaymentMethod MapNativePaymentMethod(string? tipo) => (tipo ?? string.Empty).Trim().ToLowerInvariant() switch
+    {
+        "cheque" or "check" => PaymentMethod.Cheque,
+        "remesa" or "transferencia" or "transfer" or "tarjeta" or "card" => PaymentMethod.Transferencia,
+        _ => PaymentMethod.Efectivo
+    };
 
     private static PaymentStatus MapNativePaymentStatus(string? estado) => (estado ?? string.Empty).Trim().ToUpperInvariant() switch
     {
@@ -520,9 +580,10 @@ BEGIN
     IF OBJECT_ID('dbo.CalenReportCobros', 'U') IS NOT NULL
     BEGIN
         DECLARE @maxExistente int;
-        SELECT @maxExistente = MAX(TRY_CONVERT(int, SUBSTRING(Correlativo, 3, 20)))
+        SELECT @maxExistente = MAX(TRY_CONVERT(int, SUBSTRING(LTRIM(RTRIM(Correlativo)), 3, 20)))
         FROM dbo.CalenReportCobros WITH (UPDLOCK, HOLDLOCK)
-        WHERE Correlativo LIKE 'CI[0-9]%';
+        WHERE Correlativo LIKE 'CI[0-9]%'
+          AND LEN(LTRIM(RTRIM(Correlativo))) <= 9;
 
         IF @num IS NULL OR (@maxExistente IS NOT NULL AND @num <= @maxExistente)
             SET @num = ISNULL(@maxExistente, 3857) + 1;
@@ -541,6 +602,17 @@ BEGIN
         INSERT INTO dbo.CorrelativosApp (Correlativo, App) VALUES (@nextFormatted, 'Planeador');
 
     SELECT @assigned;
+END
+ELSE IF OBJECT_ID('dbo.CalenReportCobros', 'U') IS NOT NULL
+BEGIN
+    DECLARE @maxCobro int;
+    SELECT @maxCobro = MAX(TRY_CONVERT(int, SUBSTRING(LTRIM(RTRIM(Correlativo)), 3, 20)))
+    FROM dbo.CalenReportCobros WITH (UPDLOCK, HOLDLOCK)
+    WHERE Correlativo LIKE 'CI[0-9]%'
+      AND LEN(LTRIM(RTRIM(Correlativo))) <= 9;
+
+    DECLARE @nextCobro int = ISNULL(@maxCobro, 0) + 1;
+    SELECT 'CI' + RIGHT('000000' + CONVERT(varchar(20), @nextCobro), 6);
 END
 ELSE
 BEGIN
@@ -609,9 +681,12 @@ BEGIN
     )
     VALUES (
         @Correlativo, @Factura, @CodigoCliente, @SaldoI, @MontoAbono, @SaldoFactura,
-        @Banco, 'Pendiente', @Tipo, NULL, NULL, NULL, @Identificador, NULL
+        @Banco, 'Pendiente', @Tipo, NULL, @NCheque, NULL, @Identificador, 0
     );
 END";
+            var nCheque = linea.CobroItem.MetodoPago == PaymentMethod.Cheque
+                ? TryExtractNumericRef(linea.CobroItem.Referencia)
+                : 0;
             AddParam(cmdFac, "@Correlativo", Truncate(correlativo, 50));
             AddParam(cmdFac, "@Factura", Truncate(linea.NumFactura, 100));
             AddParam(cmdFac, "@CodigoCliente", Truncate(command.CodCliente, 50));
@@ -620,6 +695,7 @@ END";
             AddDecimalParam(cmdFac, "@SaldoFactura", linea.SaldoFinal);
             AddParam(cmdFac, "@Banco", TruncateOrNull(linea.Banco, 25));
             AddParam(cmdFac, "@Tipo", Truncate(linea.TipoPagoNombre, 50));
+            AddParam(cmdFac, "@NCheque", nCheque);
             AddParam(cmdFac, "@Identificador", Truncate(linea.Identificador, 100));
             await cmdFac.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -675,6 +751,15 @@ END";
         if (string.IsNullOrWhiteSpace(value)) return null;
         var trimmed = value.Trim();
         return trimmed.Length <= maxLen ? trimmed : trimmed[..maxLen];
+    }
+
+    private static int TryExtractNumericRef(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return 0;
+        var digits = new string(raw.Where(char.IsDigit).ToArray());
+        if (digits.Length == 0) return 0;
+        if (digits.Length > 9) digits = digits[^9..];
+        return int.TryParse(digits, NumberStyles.Integer, CultureInfo.InvariantCulture, out var num) ? num : 0;
     }
 
     private static string? ExtractCorrelativo(string? referencia)

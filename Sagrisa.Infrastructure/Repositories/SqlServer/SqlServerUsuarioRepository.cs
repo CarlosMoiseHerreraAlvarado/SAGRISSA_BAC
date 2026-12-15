@@ -302,21 +302,27 @@ FROM RawStaff;";
     }
 
     public static string BuildNativeClientSelectSql(bool hasSv, bool hasGt, bool filterByIdentifier)
+        => BuildNativeClientSelectSql(
+            hasSv ? "dbo.TClientes" : null,
+            hasGt ? "dbo.TClientesGT" : null,
+            filterByIdentifier);
+
+    public static string BuildNativeClientSelectSql(string? svTableName, string? gtTableName, bool filterByIdentifier)
     {
         var joins = new List<string>(2);
         var nameCandidates = new List<string>(4);
         var emailCandidates = new List<string>(3) { "NULLIF(LTRIM(RTRIM(w.Correo)), '')" };
 
-        if (hasGt)
+        if (!string.IsNullOrWhiteSpace(gtTableName))
         {
-            joins.Add("LEFT JOIN dbo.TClientesGT gt ON UPPER(LTRIM(RTRIM(w.CodCliente))) LIKE 'GT%' AND LTRIM(RTRIM(gt.CodCliente)) = LTRIM(RTRIM(w.CodCliente))");
+            joins.Add($"LEFT JOIN {gtTableName} gt ON UPPER(LTRIM(RTRIM(w.CodCliente))) LIKE 'GT%' AND LTRIM(RTRIM(gt.CodCliente)) = LTRIM(RTRIM(w.CodCliente))");
             nameCandidates.Add("NULLIF(LTRIM(RTRIM(gt.NomCliente)), '')");
             emailCandidates.Add("NULLIF(LTRIM(RTRIM(gt.Correo)), '')");
         }
 
-        if (hasSv)
+        if (!string.IsNullOrWhiteSpace(svTableName))
         {
-            joins.Add("LEFT JOIN dbo.TClientes sv ON UPPER(LTRIM(RTRIM(w.CodCliente))) NOT LIKE 'GT%' AND LTRIM(RTRIM(sv.CodCliente)) = LTRIM(RTRIM(w.CodCliente))");
+            joins.Add($"LEFT JOIN {svTableName} sv ON UPPER(LTRIM(RTRIM(w.CodCliente))) NOT LIKE 'GT%' AND LTRIM(RTRIM(sv.CodCliente)) = LTRIM(RTRIM(w.CodCliente))");
             nameCandidates.Add("NULLIF(LTRIM(RTRIM(sv.NomCliente)), '')");
             emailCandidates.Add("NULLIF(LTRIM(RTRIM(sv.Correo)), '')");
         }
@@ -356,11 +362,10 @@ WHERE w.Password IS NOT NULL AND LTRIM(RTRIM(w.Password)) <> ''{idFilterSql};";
         if (!await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.WS_Cliente", null, cancellationToken))
             return null;
 
-        var hasSv = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.TClientes", null, cancellationToken);
-        var hasGt = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.TClientesGT", null, cancellationToken);
+        var (svTable, gtTable) = await ResolveNativeClientTablesAsync(conn, cancellationToken);
 
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = BuildNativeClientSelectSql(hasSv, hasGt, filterByIdentifier: true);
+        cmd.CommandText = BuildNativeClientSelectSql(svTable, gtTable, filterByIdentifier: true);
         var p = cmd.CreateParameter();
         p.ParameterName = "@id";
         p.Value = identifier.Trim();
@@ -404,11 +409,10 @@ WHERE w.Password IS NOT NULL AND LTRIM(RTRIM(w.Password)) <> ''{idFilterSql};";
         if (!await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.WS_Cliente", null, cancellationToken))
             return null;
 
-        var hasSv = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.TClientes", null, cancellationToken);
-        var hasGt = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.TClientesGT", null, cancellationToken);
+        var (svTable, gtTable) = await ResolveNativeClientTablesAsync(conn, cancellationToken);
 
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = BuildNativeClientSelectSql(hasSv, hasGt, filterByIdentifier: false);
+        cmd.CommandText = BuildNativeClientSelectSql(svTable, gtTable, filterByIdentifier: false);
 
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -436,6 +440,25 @@ WHERE w.Password IS NOT NULL AND LTRIM(RTRIM(w.Password)) <> ''{idFilterSql};";
         }
 
         return null;
+    }
+
+    private static async Task<(string? SvTable, string? GtTable)> ResolveNativeClientTablesAsync(
+        System.Data.Common.DbConnection conn,
+        CancellationToken cancellationToken)
+    {
+        var svTable = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.TClientes", null, cancellationToken)
+            ? "dbo.TClientes"
+            : (await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.ClientesSV", null, cancellationToken)
+                ? "dbo.ClientesSV"
+                : null);
+
+        var gtTable = await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.TClientesGT", null, cancellationToken)
+            ? "dbo.TClientesGT"
+            : (await SqlObjectMetadataCache.ExistsAsync(conn, "dbo.ClientesGT", null, cancellationToken)
+                ? "dbo.ClientesGT"
+                : null);
+
+        return (svTable, gtTable);
     }
 
     private static (string RoleName, int Rank) MapNativeRole(string? rawRol, string? cargo)

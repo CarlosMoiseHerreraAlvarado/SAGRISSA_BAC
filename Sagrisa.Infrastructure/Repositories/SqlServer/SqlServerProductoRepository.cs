@@ -99,14 +99,46 @@ public sealed class SqlServerProductoRepository(SagrisaDbContext db) : IProducto
         if (conn.State != ConnectionState.Open)
             await conn.OpenAsync(cancellationToken);
 
-        var hasExistencias = await ObjectExistsAsync(conn, "dbo.SAGMovilExistencias", cancellationToken);
-        if (!hasExistencias)
+        var sources = new List<(string ExistTable, string? LoteTable)>(2);
+        if (await ObjectExistsAsync(conn, "dbo.SAGMovilExistencias", cancellationToken))
+        {
+            var lote = await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasLote", cancellationToken)
+                ? "dbo.SAGMovilExistenciasLote"
+                : null;
+            sources.Add(("dbo.SAGMovilExistencias", lote));
+        }
+        else
+        {
+            if (await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasSV", cancellationToken))
+            {
+                var loteSv = await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasLoteSV", cancellationToken)
+                    ? "dbo.SAGMovilExistenciasLoteSV"
+                    : null;
+                sources.Add(("dbo.SAGMovilExistenciasSV", loteSv));
+            }
+            if (await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasGT", cancellationToken))
+            {
+                var loteGt = await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasLoteGT", cancellationToken)
+                    ? "dbo.SAGMovilExistenciasLoteGT"
+                    : null;
+                sources.Add(("dbo.SAGMovilExistenciasGT", loteGt));
+            }
+        }
+
+        if (sources.Count == 0)
             return db.Productos.AsNoTracking();
 
-        var hasLotes = await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasLote", cancellationToken);
+        var sql = string.Join(
+            "\nUNION ALL\n",
+            sources.Select(s => BuildProductSelectSql(s.ExistTable, s.LoteTable)));
 
-        var sql = hasLotes
-            ? @"
+        return db.Productos.FromSqlRaw(sql).AsNoTracking();
+    }
+
+    private static string BuildProductSelectSql(string existTable, string? loteTable)
+    {
+        return !string.IsNullOrWhiteSpace(loteTable)
+            ? $@"
 SELECT
     CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(e.CodProducto)) + '_' + RTRIM(LTRIM(ISNULL(e.Bodega, 'CENTRAL'))))) AS id,
     RTRIM(LTRIM(e.CodProducto))                                                 AS codigo,
@@ -130,17 +162,17 @@ SELECT
     ISNULL(RTRIM(LTRIM(e.Bodega)), N'Bodega Central')                           AS bodega,
     CONVERT(bit, 1)                                                             AS activo,
     SYSUTCDATETIME()                                                            AS created_at
-FROM dbo.SAGMovilExistencias e
+FROM {existTable} e
 OUTER APPLY (
     SELECT TOP 1 LOTNUMBR, FechaVto
-    FROM dbo.SAGMovilExistenciasLote l
-    WHERE l.CodProducto = e.CodProducto
-      AND l.Bodega = e.Bodega
+    FROM {loteTable} l
+    WHERE RTRIM(LTRIM(l.CodProducto)) = RTRIM(LTRIM(e.CodProducto))
+      AND RTRIM(LTRIM(l.Bodega)) = RTRIM(LTRIM(e.Bodega))
       AND l.LOTNUMBR IS NOT NULL
       AND RTRIM(LTRIM(l.LOTNUMBR)) <> ''
     ORDER BY l.FechaVto DESC, l.SaldoLote DESC
 ) l"
-            : @"
+            : $@"
 SELECT
     CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(e.CodProducto)) + '_' + RTRIM(LTRIM(ISNULL(e.Bodega, 'CENTRAL'))))) AS id,
     RTRIM(LTRIM(e.CodProducto))                                                 AS codigo,
@@ -164,9 +196,7 @@ SELECT
     ISNULL(RTRIM(LTRIM(e.Bodega)), N'Bodega Central')                           AS bodega,
     CONVERT(bit, 1)                                                             AS activo,
     SYSUTCDATETIME()                                                            AS created_at
-FROM dbo.SAGMovilExistencias e";
-
-        return db.Productos.FromSqlRaw(sql).AsNoTracking();
+FROM {existTable} e";
     }
 
     private static Task<bool> ObjectExistsAsync(

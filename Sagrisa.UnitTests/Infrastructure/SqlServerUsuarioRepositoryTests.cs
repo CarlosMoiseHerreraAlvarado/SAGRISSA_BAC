@@ -56,4 +56,15 @@ public sealed class SqlServerUsuarioRepositoryTests
             Assert.DoesNotContain("@id", sql);
         }
     }
+
+    [Fact]
+    public void BuildNativeClientSelectSql_SoportaVistasNativasClientesSvYGt()
+    {
+        var sql = SqlServerUsuarioRepository.BuildNativeClientSelectSql("dbo.ClientesSV", "dbo.ClientesGT", filterByIdentifier: true);
+
+        Assert.Contains("LEFT JOIN dbo.ClientesSV sv", sql);
+        Assert.Contains("LEFT JOIN dbo.ClientesGT gt", sql);
+        Assert.DoesNotContain("dbo.TClientes", sql);
+        Assert.Contains("FROM dbo.WS_Cliente w", sql);
+    }
 }

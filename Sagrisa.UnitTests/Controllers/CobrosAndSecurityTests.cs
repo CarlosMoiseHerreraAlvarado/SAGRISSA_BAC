@@ -7,6 +7,7 @@ using Moq;
 using Sagrisa.API.Controllers;
 using Sagrisa.Application.Common;
 using Sagrisa.Application.DTOs.Auth;
+using Sagrisa.Application.DTOs.Cobros;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
@@ -168,5 +169,89 @@ public sealed class CobrosAndSecurityTests
 
         Assert.Single(payload.Data!.Items);
         Assert.Equal("Ana Agrícola", payload.Data.Items.First().Nombre);
+    }
+
+    [Fact]
+    public async Task CobrosController_PagoDivididoEnUnaFactura_ConservaTodosLosMediosDePagoYEncadenaSaldo()
+    {
+        var cobroRepo = new Mock<ICobroRepository>();
+        CalenReciboCommand? capturedCommand = null;
+        cobroRepo.Setup(x => x.BuscarDuplicadoAsync(It.IsAny<Guid?>(), It.IsAny<Guid>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((Cobro?)null);
+        cobroRepo.Setup(x => x.RegistrarReciboAsync(It.IsAny<CalenReciboCommand>(), It.IsAny<CancellationToken>()))
+            .Callback<CalenReciboCommand, CancellationToken>((cmd, _) => capturedCommand = cmd)
+            .ReturnsAsync((CalenReciboCommand cmd, CancellationToken _) =>
+                new CalenReciboResult(
+                    "CI004546",
+                    false,
+                    cmd.Lineas.Select(l => new Cobro
+                    {
+                        Id = l.CobroItem.CobroId,
+                        FacturaId = l.CobroItem.FacturaId,
+                        NumFactura = l.NumFactura,
+                        CodCliente = cmd.CodCliente,
+                        CodVendedor = cmd.CodVendedor,
+                        Monto = l.MontoAbono,
+                        MetodoPago = l.CobroItem.MetodoPago,
+                        Referencia = $"CI004546|{l.Identificador}",
+                        Status = PaymentStatus.Pending,
+                        CreatedAt = DateTime.UtcNow
+                    }).ToList()));
+
+        var facturaId = Guid.NewGuid();
+        var facturaRepo = new Mock<IFacturaRepository>();
+        facturaRepo.Setup(x => x.ObtenerPorIdAsync(facturaId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Factura { Id = facturaId, NumFactura = "FAEL0059217", CodCliente = "SVC6272", TotalFactura = 100m, Saldo = 100m });
+
+        var clienteRepo = new Mock<IClienteRepository>();
+        var cliente = new Cliente { CodCliente = "SVC6272", NomCliente = "CLIENTE TEST", Vendedor = "SVOFIGU" };
+        clienteRepo.Setup(x => x.ObtenerTodosAsync(It.IsAny<CancellationToken>())).ReturnsAsync([cliente]);
+        clienteRepo.Setup(x => x.ObtenerPorCodigoAsync("SVC6272", It.IsAny<CancellationToken>())).ReturnsAsync(cliente);
+
+        var usuarioRepo = new Mock<IUsuarioRepository>();
+        usuarioRepo.Setup(x => x.ObtenerTodosAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
+
+        var controller = new CobrosController(cobroRepo.Object, facturaRepo.Object, clienteRepo.Object, usuarioRepo.Object)
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity(
+                    [
+                        new Claim(ClaimTypes.Role, "Vendedor"),
+                        new Claim("codVendedor", "SVOFIGU")
+                    ], "test"))
+                }
+            }
+        };
+
+        var req = new RegistrarCobroRequest
+        {
+            Id = Guid.NewGuid(),
+            CodCliente = "SVC6272",
+            Facturas = [new RegistrarCobroFacturaItem { FacturaId = facturaId, NumFactura = "FAEL0059217", MontoAbono = 25m }],
+            Pagos =
+            [
+                new RegistrarCobroPagoItem { Tipo = "efectivo", Monto = 10m },
+                new RegistrarCobroPagoItem { Tipo = "cheque", Banco = "AGRICOLA", Referencia = "CHQ-555", Monto = 15m }
+            ]
+        };
+
+        var res = await controller.Registrar(req, CancellationToken.None);
+        var created = Assert.IsType<ObjectResult>(res);
+        Assert.Equal(StatusCodes.Status201Created, created.StatusCode);
+
+        Assert.NotNull(capturedCommand);
+        Assert.Equal(2, capturedCommand!.Lineas.Count);
+        Assert.Equal("Efectivo", capturedCommand.Lineas[0].TipoPagoNombre);
+        Assert.Equal(100m, capturedCommand.Lineas[0].SaldoInicial);
+        Assert.Equal(10m, capturedCommand.Lineas[0].MontoAbono);
+        Assert.Equal(90m, capturedCommand.Lineas[0].SaldoFinal);
+        Assert.Equal("Cheque", capturedCommand.Lineas[1].TipoPagoNombre);
+        Assert.Equal("AGRICOLA", capturedCommand.Lineas[1].Banco);
+        Assert.Equal(90m, capturedCommand.Lineas[1].SaldoInicial);
+        Assert.Equal(15m, capturedCommand.Lineas[1].MontoAbono);
+        Assert.Equal(75m, capturedCommand.Lineas[1].SaldoFinal);
     }
 }

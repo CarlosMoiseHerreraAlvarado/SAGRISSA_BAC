@@ -90,66 +90,60 @@ public sealed class SqlServerClienteRepository(SagrisaDbContext db) : IClienteRe
         if (conn.State != ConnectionState.Open)
             await conn.OpenAsync(cancellationToken);
 
-        var hasSv = await ObjectExistsAsync(conn, "dbo.TClientes", null, cancellationToken);
-        var hasGt = await ObjectExistsAsync(conn, "dbo.TClientesGT", null, cancellationToken);
-        if (!hasSv && !hasGt)
+        var svSource = await ResolveTableAsync(conn, cancellationToken, "dbo.TClientes", "dbo.ClientesSV");
+        var gtSource = await ResolveTableAsync(conn, cancellationToken, "dbo.TClientesGT", "dbo.ClientesGT");
+        if (svSource is null && gtSource is null)
             return db.Clientes.AsNoTracking();
 
         var parts = new List<string>(2);
-        if (hasSv)
+        if (svSource is not null)
         {
-            parts.Add(@"
-SELECT
-    RTRIM(LTRIM(c.CodCliente))                                               AS cod_cliente,
-    CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(c.CodCliente))))  AS profile_id,
-    RTRIM(LTRIM(ISNULL(c.NomCliente, '')))                                   AS nom_cliente,
-    RTRIM(LTRIM(c.CodCliente))                                               AS dui,
-    RTRIM(LTRIM(c.Clase))                                                    AS clase,
-    RTRIM(LTRIM(c.Vendedor))                                                 AS vendedor,
-    RTRIM(LTRIM(c.Ciudad))                                                   AS ciudad,
-    RTRIM(LTRIM(c.Ciudad))                                                   AS direccion,
-    CONVERT(nvarchar(50), NULL)                                              AS telefono,
-    RTRIM(LTRIM(c.TPago))                                                    AS tpago,
-    CONVERT(int, ISNULL(c.INACTIVE, 0))                                      AS inactive,
-    CONVERT(int, ISNULL(c.HOLD, 0))                                          AS hold,
-    RTRIM(LTRIM(c.LPrecios))                                                 AS l_precios,
-    CONVERT(decimal(18,2), ISNULL(c.MontoCredito, 0))                        AS monto_credito,
-    CONVERT(decimal(18,2), ISNULL(c.TotalDeuda, 0))                          AS total_deuda,
-    CONVERT(decimal(18,2), ISNULL(c.SaldoCredito, 0))                        AS saldo_credito,
-    RTRIM(LTRIM(c.Correo))                                                   AS correo,
-    SYSUTCDATETIME()                                                         AS created_at
-FROM dbo.TClientes c
-WHERE ISNULL(c.INACTIVE, 0) <> 1 AND ISNULL(c.HOLD, 0) <> 1");
+            parts.Add(BuildNativeClienteSelectSql(svSource, "LPrecios"));
         }
 
-        if (hasGt)
+        if (gtSource is not null)
         {
-            parts.Add(@"
-SELECT
-    RTRIM(LTRIM(c.CodCliente))                                               AS cod_cliente,
-    CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(c.CodCliente))))  AS profile_id,
-    RTRIM(LTRIM(ISNULL(c.NomCliente, '')))                                   AS nom_cliente,
-    RTRIM(LTRIM(c.CodCliente))                                               AS dui,
-    RTRIM(LTRIM(c.Clase))                                                    AS clase,
-    RTRIM(LTRIM(c.Vendedor))                                                 AS vendedor,
-    RTRIM(LTRIM(c.Ciudad))                                                   AS ciudad,
-    RTRIM(LTRIM(c.Ciudad))                                                   AS direccion,
-    CONVERT(nvarchar(50), NULL)                                              AS telefono,
-    RTRIM(LTRIM(c.TPago))                                                    AS tpago,
-    CONVERT(int, ISNULL(c.INACTIVE, 0))                                      AS inactive,
-    CONVERT(int, ISNULL(c.HOLD, 0))                                          AS hold,
-    RTRIM(LTRIM(c.Lprecios))                                                 AS l_precios,
-    CONVERT(decimal(18,2), ISNULL(c.MontoCredito, 0))                        AS monto_credito,
-    CONVERT(decimal(18,2), ISNULL(c.TotalDeuda, 0))                          AS total_deuda,
-    CONVERT(decimal(18,2), ISNULL(c.SaldoCredito, 0))                        AS saldo_credito,
-    RTRIM(LTRIM(c.Correo))                                                   AS correo,
-    SYSUTCDATETIME()                                                         AS created_at
-FROM dbo.TClientesGT c
-WHERE ISNULL(c.INACTIVE, 0) <> 1 AND ISNULL(c.HOLD, 0) <> 1");
+            parts.Add(BuildNativeClienteSelectSql(gtSource, "Lprecios"));
         }
 
         var sql = string.Join("\nUNION ALL\n", parts);
         return db.Clientes.FromSqlRaw(sql).AsNoTracking();
+    }
+
+    private static string BuildNativeClienteSelectSql(string tableName, string lPreciosColumn) => $@"
+SELECT
+    RTRIM(LTRIM(c.CodCliente))                                               AS cod_cliente,
+    CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(c.CodCliente))))  AS profile_id,
+    RTRIM(LTRIM(ISNULL(c.NomCliente, '')))                                   AS nom_cliente,
+    RTRIM(LTRIM(c.CodCliente))                                               AS dui,
+    RTRIM(LTRIM(c.Clase))                                                    AS clase,
+    RTRIM(LTRIM(c.Vendedor))                                                 AS vendedor,
+    RTRIM(LTRIM(c.Ciudad))                                                   AS ciudad,
+    RTRIM(LTRIM(c.Ciudad))                                                   AS direccion,
+    CONVERT(nvarchar(50), NULL)                                              AS telefono,
+    RTRIM(LTRIM(c.TPago))                                                    AS tpago,
+    CONVERT(int, ISNULL(c.INACTIVE, 0))                                      AS inactive,
+    CONVERT(int, ISNULL(c.HOLD, 0))                                          AS hold,
+    RTRIM(LTRIM(c.{lPreciosColumn}))                                         AS l_precios,
+    CONVERT(decimal(18,2), ISNULL(c.MontoCredito, 0))                        AS monto_credito,
+    CONVERT(decimal(18,2), ISNULL(c.TotalDeuda, 0))                          AS total_deuda,
+    CONVERT(decimal(18,2), ISNULL(c.SaldoCredito, 0))                        AS saldo_credito,
+    RTRIM(LTRIM(c.Correo))                                                   AS correo,
+    SYSUTCDATETIME()                                                         AS created_at
+FROM {tableName} c
+WHERE ISNULL(c.INACTIVE, 0) <> 1 AND ISNULL(c.HOLD, 0) <> 1";
+
+    private static async Task<string?> ResolveTableAsync(
+        System.Data.Common.DbConnection conn,
+        CancellationToken cancellationToken,
+        params string[] candidates)
+    {
+        foreach (var candidate in candidates)
+        {
+            if (await ObjectExistsAsync(conn, candidate, null, cancellationToken))
+                return candidate;
+        }
+        return null;
     }
 
     private static Task<bool> ObjectExistsAsync(

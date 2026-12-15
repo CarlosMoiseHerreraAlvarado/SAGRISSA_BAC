@@ -984,7 +984,7 @@ public sealed class ManagementController(
         if (!IsGlobalPrivileged())
         {
             var scopedOrders = await GetScopedOrders(cancellationToken);
-            if (!scopedOrders.Any(x => x.Id == pedido.Id))
+            if (!scopedOrders.Any(x => IsSameOrder(x, pedido)))
                 return Forbid();
         }
 
@@ -1093,6 +1093,13 @@ public sealed class ManagementController(
 
     private static bool MatchAreaOrDivision(string? userDivision, string? requestedArea) =>
         DivisionScopeHelper.MatchAreaOrDivision(userDivision, requestedArea);
+
+    private static bool IsSameOrder(Sagrisa.Domain.Entities.Pedido a, Sagrisa.Domain.Entities.Pedido b)
+        => a.Id == b.Id ||
+           (!string.IsNullOrWhiteSpace(a.NumPedido) &&
+            string.Equals(a.NumPedido.Trim(), b.NumPedido?.Trim(), StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(a.CodCliente.Trim(), b.CodCliente?.Trim(), StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(a.CodVendedor.Trim(), b.CodVendedor?.Trim(), StringComparison.OrdinalIgnoreCase));
 
     private async Task<IReadOnlyCollection<Sagrisa.Domain.Entities.Pedido>> GetScopedOrders(CancellationToken cancellationToken, string? areaOverride = null)
     {

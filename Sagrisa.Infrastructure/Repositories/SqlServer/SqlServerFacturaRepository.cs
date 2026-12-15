@@ -195,13 +195,13 @@ public sealed class SqlServerFacturaRepository(SagrisaDbContext db) : IFacturaRe
         if (conn.State != ConnectionState.Open)
             await conn.OpenAsync(cancellationToken);
 
-        var hasSv = await ObjectExistsAsync(conn, "dbo.TSAGFacturasHApp", null, cancellationToken);
-        var hasGt = await ObjectExistsAsync(conn, "dbo.TSAGFacturasHApp_GT", null, cancellationToken);
-        if (!hasSv && !hasGt) return list;
+        var svDetail = await ResolveTableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp", "dbo.SAGDetalleFacturasSV");
+        var gtDetail = await ResolveTableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp_GT", "dbo.SAGDetalleFacturasGT");
+        if (svDetail is null && gtDetail is null) return list;
 
         var parts = new List<string>(2);
-        if (hasSv) parts.Add("SELECT Producto, Cantidad, PrecioU, TotalPrecio FROM dbo.TSAGFacturasHApp WHERE RTRIM(Documento) = @doc");
-        if (hasGt) parts.Add("SELECT Producto, Cantidad, PrecioU, TotalPrecio FROM dbo.TSAGFacturasHApp_GT WHERE RTRIM(Documento) = @doc");
+        if (svDetail is not null) parts.Add($"SELECT Producto, Cantidad, PrecioU, TotalPrecio FROM {svDetail} WHERE RTRIM(Documento) = @doc");
+        if (gtDetail is not null) parts.Add($"SELECT Producto, Cantidad, PrecioU, TotalPrecio FROM {gtDetail} WHERE RTRIM(Documento) = @doc");
 
         using var cmd = conn.CreateCommand();
         cmd.CommandText = string.Join("\nUNION ALL\n", parts);
@@ -236,96 +236,32 @@ public sealed class SqlServerFacturaRepository(SagrisaDbContext db) : IFacturaRe
 
         var hasPendSv = await ObjectExistsAsync(conn, "dbo.SAGListadoFacturasSV", null, cancellationToken);
         var hasPendGt = await ObjectExistsAsync(conn, "dbo.SAGListadoFacturasGT", null, cancellationToken);
-        var hasHistSv = await ObjectExistsAsync(conn, "dbo.TSAGFacturasHApp", null, cancellationToken);
-        var hasHistGt = await ObjectExistsAsync(conn, "dbo.TSAGFacturasHApp_GT", null, cancellationToken);
+        var saldosTable = await ResolveTableAsync(conn, cancellationToken, "dbo.SAGSaldosFacturasSV", "dbo.SAGSaldosFacturas");
+        var histSvTable = await ResolveTableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp", "dbo.SAGDetalleFacturasSV");
+        var histGtTable = await ResolveTableAsync(conn, cancellationToken, "dbo.TSAGFacturasHApp_GT", "dbo.SAGDetalleFacturasGT");
 
-        if (!hasPendSv && !hasPendGt && !hasHistSv && !hasHistGt)
+        if (!hasPendSv && !hasPendGt && saldosTable is null && histSvTable is null && histGtTable is null)
             return await db.Facturas.AsNoTracking().OrderByDescending(x => x.FechaEmision).ToListAsync(cancellationToken);
 
         var pendWhere = BuildWhereClause("f.CodigoCliente", "f.Factura", codCliente, codClientesCsv, numFactura, null);
         var histWhere = BuildWhereClause("h.CodCliente", "h.Documento", codCliente, codClientesCsv, numFactura, histCutoff);
         var topClause = maxHistPerCountry.HasValue ? $"TOP ({maxHistPerCountry.Value}) " : string.Empty;
 
-        var parts = new List<string>(4);
+        var parts = new List<string>(5);
         if (hasPendSv)
-        {
-            parts.Add($@"
-SELECT
-    1 AS prio,
-    CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(f.Factura)) + '_' + RTRIM(LTRIM(f.CodigoCliente)))) AS id,
-    RTRIM(LTRIM(f.Factura))                                                  AS num_factura,
-    RTRIM(LTRIM(f.CodigoCliente))                                            AS cod_cliente,
-    CONVERT(datetime2(3), DATEADD(DAY, -30, f.FechaVence))                   AS fecha_emision,
-    CONVERT(datetime2(3), f.FechaVence)                                      AS fecha_vencimiento,
-    CONVERT(decimal(18,2), ISNULL(f.Saldo, 0))                               AS total_factura,
-    CONVERT(decimal(18,2), ISNULL(f.Saldo, 0))                               AS saldo,
-    CONVERT(smallint, 1)                                                     AS status
-FROM dbo.SAGListadoFacturasSV f
-WHERE f.Factura IS NOT NULL AND RTRIM(LTRIM(f.Factura)) <> ''{pendWhere}");
-        }
+            parts.Add(BuildPendingSelectSql("dbo.SAGListadoFacturasSV", 1, pendWhere));
 
         if (hasPendGt)
-        {
-            parts.Add($@"
-SELECT
-    2 AS prio,
-    CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(f.Factura)) + '_' + RTRIM(LTRIM(f.CodigoCliente)))) AS id,
-    RTRIM(LTRIM(f.Factura))                                                  AS num_factura,
-    RTRIM(LTRIM(f.CodigoCliente))                                            AS cod_cliente,
-    CONVERT(datetime2(3), DATEADD(DAY, -30, f.FechaVence))                   AS fecha_emision,
-    CONVERT(datetime2(3), f.FechaVence)                                      AS fecha_vencimiento,
-    CONVERT(decimal(18,2), ISNULL(f.Saldo, 0))                               AS total_factura,
-    CONVERT(decimal(18,2), ISNULL(f.Saldo, 0))                               AS saldo,
-    CONVERT(smallint, 1)                                                     AS status
-FROM dbo.SAGListadoFacturasGT f
-WHERE f.Factura IS NOT NULL AND RTRIM(LTRIM(f.Factura)) <> ''{pendWhere}");
-        }
+            parts.Add(BuildPendingSelectSql("dbo.SAGListadoFacturasGT", 2, pendWhere));
 
-        if (hasHistSv)
-        {
-            var histSvBody = $@"
-    SELECT {topClause}
-        3 AS prio,
-        CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(h.Documento)) + '_' + RTRIM(LTRIM(h.CodCliente)))) AS id,
-        RTRIM(LTRIM(h.Documento))                                                AS num_factura,
-        RTRIM(LTRIM(h.CodCliente))                                               AS cod_cliente,
-        CONVERT(datetime2(3), MIN(h.FechaDoc))                                   AS fecha_emision,
-        CONVERT(datetime2(3), DATEADD(DAY, 30, MIN(h.FechaDoc)))                 AS fecha_vencimiento,
-        CONVERT(decimal(18,2), SUM(ISNULL(h.TotalPrecio, 0)))                    AS total_factura,
-        CONVERT(decimal(18,2), 0)                                                AS saldo,
-        CONVERT(smallint, 4)                                                     AS status
-    FROM dbo.TSAGFacturasHApp h
-    WHERE h.Documento IS NOT NULL AND RTRIM(LTRIM(h.Documento)) <> ''
-      AND h.CodCliente IS NOT NULL AND RTRIM(LTRIM(h.CodCliente)) <> ''{histWhere}
-    GROUP BY RTRIM(LTRIM(h.Documento)), RTRIM(LTRIM(h.CodCliente))";
+        if (saldosTable is not null)
+            parts.Add(BuildPendingSelectSql(saldosTable, 3, $"{pendWhere} AND ISNULL(f.Saldo, 0) > 0"));
 
-            parts.Add(maxHistPerCountry.HasValue
-                ? $"SELECT * FROM (\n{histSvBody}\n    ORDER BY MIN(h.FechaDoc) DESC\n) hist_sv"
-                : histSvBody);
-        }
+        if (histSvTable is not null)
+            parts.Add(BuildHistorySelectSql(histSvTable, 4, "hist_sv", topClause, histWhere, maxHistPerCountry));
 
-        if (hasHistGt)
-        {
-            var histGtBody = $@"
-    SELECT {topClause}
-        4 AS prio,
-        CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(h.Documento)) + '_' + RTRIM(LTRIM(h.CodCliente)))) AS id,
-        RTRIM(LTRIM(h.Documento))                                                AS num_factura,
-        RTRIM(LTRIM(h.CodCliente))                                               AS cod_cliente,
-        CONVERT(datetime2(3), MIN(h.FechaDoc))                                   AS fecha_emision,
-        CONVERT(datetime2(3), DATEADD(DAY, 30, MIN(h.FechaDoc)))                 AS fecha_vencimiento,
-        CONVERT(decimal(18,2), SUM(ISNULL(h.TotalPrecio, 0)))                    AS total_factura,
-        CONVERT(decimal(18,2), 0)                                                AS saldo,
-        CONVERT(smallint, 4)                                                     AS status
-    FROM dbo.TSAGFacturasHApp_GT h
-    WHERE h.Documento IS NOT NULL AND RTRIM(LTRIM(h.Documento)) <> ''
-      AND h.CodCliente IS NOT NULL AND RTRIM(LTRIM(h.CodCliente)) <> ''{histWhere}
-    GROUP BY RTRIM(LTRIM(h.Documento)), RTRIM(LTRIM(h.CodCliente))";
-
-            parts.Add(maxHistPerCountry.HasValue
-                ? $"SELECT * FROM (\n{histGtBody}\n    ORDER BY MIN(h.FechaDoc) DESC\n) hist_gt"
-                : histGtBody);
-        }
+        if (histGtTable is not null)
+            parts.Add(BuildHistorySelectSql(histGtTable, 5, "hist_gt", topClause, histWhere, maxHistPerCountry));
 
         using var cmd = conn.CreateCommand();
         cmd.CommandText = string.Join("\nUNION ALL\n", parts);
@@ -400,6 +336,62 @@ WHERE f.Factura IS NOT NULL AND RTRIM(LTRIM(f.Factura)) <> ''{pendWhere}");
         p.ParameterName = name;
         p.Value = value;
         cmd.Parameters.Add(p);
+    }
+
+    private static string BuildPendingSelectSql(string tableName, int prio, string pendWhere) => $@"
+SELECT
+    {prio} AS prio,
+    CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(f.Factura)) + '_' + RTRIM(LTRIM(f.CodigoCliente)))) AS id,
+    RTRIM(LTRIM(f.Factura))                                                  AS num_factura,
+    RTRIM(LTRIM(f.CodigoCliente))                                            AS cod_cliente,
+    CONVERT(datetime2(3), DATEADD(DAY, -30, f.FechaVence))                   AS fecha_emision,
+    CONVERT(datetime2(3), f.FechaVence)                                      AS fecha_vencimiento,
+    CONVERT(decimal(18,2), ISNULL(f.Saldo, 0))                               AS total_factura,
+    CONVERT(decimal(18,2), ISNULL(f.Saldo, 0))                               AS saldo,
+    CONVERT(smallint, 1)                                                     AS status
+FROM {tableName} f
+WHERE f.Factura IS NOT NULL AND RTRIM(LTRIM(f.Factura)) <> ''{pendWhere}";
+
+    private static string BuildHistorySelectSql(
+        string tableName,
+        int prio,
+        string alias,
+        string topClause,
+        string histWhere,
+        int? maxHistPerCountry)
+    {
+        var body = $@"
+    SELECT {topClause}
+        {prio} AS prio,
+        CONVERT(uniqueidentifier, HASHBYTES('MD5', RTRIM(LTRIM(h.Documento)) + '_' + RTRIM(LTRIM(h.CodCliente)))) AS id,
+        RTRIM(LTRIM(h.Documento))                                                AS num_factura,
+        RTRIM(LTRIM(h.CodCliente))                                               AS cod_cliente,
+        CONVERT(datetime2(3), MIN(h.FechaDoc))                                   AS fecha_emision,
+        CONVERT(datetime2(3), DATEADD(DAY, 30, MIN(h.FechaDoc)))                 AS fecha_vencimiento,
+        CONVERT(decimal(18,2), SUM(ISNULL(h.TotalPrecio, 0)))                    AS total_factura,
+        CONVERT(decimal(18,2), 0)                                                AS saldo,
+        CONVERT(smallint, 4)                                                     AS status
+    FROM {tableName} h
+    WHERE h.Documento IS NOT NULL AND RTRIM(LTRIM(h.Documento)) <> ''
+      AND h.CodCliente IS NOT NULL AND RTRIM(LTRIM(h.CodCliente)) <> ''{histWhere}
+    GROUP BY RTRIM(LTRIM(h.Documento)), RTRIM(LTRIM(h.CodCliente))";
+
+        return maxHistPerCountry.HasValue
+            ? $"SELECT * FROM (\n{body}\n    ORDER BY MIN(h.FechaDoc) DESC\n) {alias}"
+            : body;
+    }
+
+    private static async Task<string?> ResolveTableAsync(
+        DbConnection conn,
+        CancellationToken cancellationToken,
+        params string[] candidates)
+    {
+        foreach (var candidate in candidates)
+        {
+            if (await ObjectExistsAsync(conn, candidate, null, cancellationToken))
+                return candidate;
+        }
+        return null;
     }
 
     private static Task<bool> ObjectExistsAsync(

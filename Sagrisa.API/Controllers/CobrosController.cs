@@ -271,33 +271,14 @@ public sealed class CobrosController(
             }
         }
 
-        // 8. Construir líneas para CalenReportFacturas con GUID determinístico por índice
+        // 8. Construir líneas para CalenReportFacturas repartiendo cada medio de pago sobre las facturas abonadas
         var cliente = await clienteRepository.ObtenerPorCodigoAsync(targetCustomerCode, cancellationToken);
         var nombreCliente = FirstNonEmpty(cliente?.NomCliente, request.CustomerName, targetCustomerCode)!;
         var sellerCode = DivisionScopeHelper.IsSeller(CurrentUserRole)
             ? (CurrentUserCodVendedor ?? string.Empty)
             : (FirstNonEmpty(request.CodVendedor, CurrentUserCodVendedor, cliente?.Vendedor) ?? "PWA");
 
-        var primaryPay = paymentInputs[0];
-        var lineas = new List<CalenFacturaLineaCommand>(invoiceEntries.Count);
-        for (var i = 0; i < invoiceEntries.Count; i++)
-        {
-            var (fac, abono) = invoiceEntries[i];
-            var pay = i < paymentInputs.Count ? paymentInputs[i] : primaryPay;
-            var cobroRowId = i == 0 ? idempotencyId : DeriveDeterministicGuid(idempotencyId, i);
-            var saldoInicial = decimal.Round(fac.Saldo, 2, MidpointRounding.AwayFromZero);
-            var saldoFinal = Math.Max(0m, decimal.Round(saldoInicial - abono, 2, MidpointRounding.AwayFromZero));
-
-            lineas.Add(new CalenFacturaLineaCommand(
-                new GuidCobroPair(cobroRowId, fac.Id, abono, pay.Method, pay.Referencia),
-                fac.NumFactura,
-                saldoInicial,
-                abono,
-                saldoFinal,
-                pay.TipoNombre,
-                pay.Banco,
-                pay.Identificador));
-        }
+        var lineas = BuildAllocatedInvoiceLines(idempotencyId, invoiceEntries, paymentInputs);
 
         var montoLetras = MontoEnLetrasHelper.Convertir(montoTotal);
         var command = new CalenReciboCommand(
@@ -567,6 +548,82 @@ public sealed class CobrosController(
     {
         var baseName = Path.GetFileName(name.Trim());
         return baseName.Length <= 120 ? baseName : baseName[..120];
+    }
+
+    private static List<CalenFacturaLineaCommand> BuildAllocatedInvoiceLines(
+        Guid idempotencyId,
+        IReadOnlyList<(Factura Factura, decimal MontoAbono)> invoiceEntries,
+        IReadOnlyList<(PaymentMethod Method, string TipoNombre, string? Banco, string? Referencia, decimal Monto, string Identificador)> paymentInputs)
+    {
+        var lineas = new List<CalenFacturaLineaCommand>(Math.Max(invoiceEntries.Count, paymentInputs.Count));
+        var invIndex = 0;
+        var payIndex = 0;
+        var invRemaining = invoiceEntries[0].MontoAbono;
+        var payRemaining = paymentInputs[0].Monto;
+        var currentInvSaldo = decimal.Round(invoiceEntries[0].Factura.Saldo, 2, MidpointRounding.AwayFromZero);
+
+        while (invIndex < invoiceEntries.Count && payIndex < paymentInputs.Count)
+        {
+            var fac = invoiceEntries[invIndex].Factura;
+            var pay = paymentInputs[payIndex];
+            var slice = decimal.Round(Math.Min(invRemaining, payRemaining), 2, MidpointRounding.AwayFromZero);
+            if (slice <= 0m)
+            {
+                if (invRemaining <= 0m)
+                {
+                    invIndex++;
+                    if (invIndex < invoiceEntries.Count)
+                    {
+                        invRemaining = invoiceEntries[invIndex].MontoAbono;
+                        currentInvSaldo = decimal.Round(invoiceEntries[invIndex].Factura.Saldo, 2, MidpointRounding.AwayFromZero);
+                    }
+                }
+                if (payRemaining <= 0m)
+                {
+                    payIndex++;
+                    if (payIndex < paymentInputs.Count)
+                        payRemaining = paymentInputs[payIndex].Monto;
+                }
+                continue;
+            }
+
+            var lineIdx = lineas.Count;
+            var cobroRowId = lineIdx == 0 ? idempotencyId : DeriveDeterministicGuid(idempotencyId, lineIdx);
+            var saldoFinal = Math.Max(0m, decimal.Round(currentInvSaldo - slice, 2, MidpointRounding.AwayFromZero));
+
+            lineas.Add(new CalenFacturaLineaCommand(
+                new GuidCobroPair(cobroRowId, fac.Id, slice, pay.Method, pay.Referencia),
+                fac.NumFactura,
+                currentInvSaldo,
+                slice,
+                saldoFinal,
+                pay.TipoNombre,
+                pay.Banco,
+                pay.Identificador));
+
+            currentInvSaldo = saldoFinal;
+            invRemaining = decimal.Round(invRemaining - slice, 2, MidpointRounding.AwayFromZero);
+            payRemaining = decimal.Round(payRemaining - slice, 2, MidpointRounding.AwayFromZero);
+
+            if (invRemaining <= 0m)
+            {
+                invIndex++;
+                if (invIndex < invoiceEntries.Count)
+                {
+                    invRemaining = invoiceEntries[invIndex].MontoAbono;
+                    currentInvSaldo = decimal.Round(invoiceEntries[invIndex].Factura.Saldo, 2, MidpointRounding.AwayFromZero);
+                }
+            }
+
+            if (payRemaining <= 0m)
+            {
+                payIndex++;
+                if (payIndex < paymentInputs.Count)
+                    payRemaining = paymentInputs[payIndex].Monto;
+            }
+        }
+
+        return lineas;
     }
 
     private static Guid DeriveDeterministicGuid(Guid seed, int index)
