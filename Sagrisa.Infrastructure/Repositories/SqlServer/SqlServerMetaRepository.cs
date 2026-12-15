@@ -65,73 +65,11 @@ public sealed class SqlServerMetaRepository(
 
         // 1. El Salvador: dbo.SAGDetalleVentas (USD)
         if (await TableExistsAsync(connection, "dbo.SAGDetalleVentas", cancellationToken))
-        {
-            var sellerClause = singleSeller is not null ? " AND RTRIM(VENDEDOR) = @SingleSeller" : string.Empty;
-            using var cmd = connection.CreateCommand();
-            cmd.CommandText = $@"
-SELECT RTRIM(ISNULL(VENDEDOR, '')) AS CodVendedor,
-       RTRIM(ISNULL(DIVISION, '')) AS DivisionRaw,
-       ANO,
-       MES,
-       SUM(CASE WHEN RTRIM(ISNULL(TIPO, '')) = 'VEN' THEN ISNULL(Monto, 0) ELSE 0 END) AS Ventas,
-       SUM(CASE WHEN RTRIM(ISNULL(TIPO, '')) = 'PRE' THEN ISNULL(PRESUPUESTO, 0) ELSE 0 END) AS Presupuesto
-FROM dbo.SAGDetalleVentas
-WHERE ANO = @Ano AND MES BETWEEN @MesInicio AND @MesFin{sellerClause}
-GROUP BY RTRIM(ISNULL(VENDEDOR, '')), RTRIM(ISNULL(DIVISION, '')), ANO, MES;";
-            AddParam(cmd, "@Ano", ano);
-            AddParam(cmd, "@MesInicio", mesInicio);
-            AddParam(cmd, "@MesFin", mesFin);
-            if (singleSeller is not null) AddParam(cmd, "@SingleSeller", singleSeller);
-
-            using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                var seller = reader.GetString(0).Trim();
-                if (filterSet is not null && !filterSet.Contains(seller)) continue;
-                var divCode = MapDivisionCode(reader.GetString(1));
-                ventas.Add(new VentaMetaMensual(
-                    "SV", "USD", seller, divCode,
-                    Convert.ToInt32(reader.GetValue(2)),
-                    Convert.ToInt32(reader.GetValue(3)),
-                    Convert.ToDecimal(reader.GetValue(4)),
-                    Convert.ToDecimal(reader.GetValue(5))));
-            }
-        }
+            await LoadVentasByCountryViewAsync(connection, "dbo.SAGDetalleVentas", "VENDEDOR", "Monto", "SV", "USD", ano, mesInicio, mesFin, singleSeller, filterSet, ventas, cancellationToken);
 
         // 2. Guatemala: dbo.SAGDetalleVentasGT (GTQ)
         if (await TableExistsAsync(connection, "dbo.SAGDetalleVentasGT", cancellationToken))
-        {
-            var sellerClause = singleSeller is not null ? " AND RTRIM(Vendedor) = @SingleSeller" : string.Empty;
-            using var cmd = connection.CreateCommand();
-            cmd.CommandText = $@"
-SELECT RTRIM(ISNULL(Vendedor, '')) AS CodVendedor,
-       RTRIM(ISNULL(DIVISION, '')) AS DivisionRaw,
-       ANO,
-       MES,
-       SUM(CASE WHEN RTRIM(ISNULL(TIPO, '')) = 'VEN' THEN ISNULL(MONTO, 0) ELSE 0 END) AS Ventas,
-       SUM(CASE WHEN RTRIM(ISNULL(TIPO, '')) = 'PRE' THEN ISNULL(PRESUPUESTO, 0) ELSE 0 END) AS Presupuesto
-FROM dbo.SAGDetalleVentasGT
-WHERE ANO = @Ano AND MES BETWEEN @MesInicio AND @MesFin{sellerClause}
-GROUP BY RTRIM(ISNULL(Vendedor, '')), RTRIM(ISNULL(DIVISION, '')), ANO, MES;";
-            AddParam(cmd, "@Ano", ano);
-            AddParam(cmd, "@MesInicio", mesInicio);
-            AddParam(cmd, "@MesFin", mesFin);
-            if (singleSeller is not null) AddParam(cmd, "@SingleSeller", singleSeller);
-
-            using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                var seller = reader.GetString(0).Trim();
-                if (filterSet is not null && !filterSet.Contains(seller)) continue;
-                var divCode = MapDivisionCode(reader.GetString(1));
-                ventas.Add(new VentaMetaMensual(
-                    "GT", "GTQ", seller, divCode,
-                    Convert.ToInt32(reader.GetValue(2)),
-                    Convert.ToInt32(reader.GetValue(3)),
-                    Convert.ToDecimal(reader.GetValue(4)),
-                    Convert.ToDecimal(reader.GetValue(5))));
-            }
-        }
+            await LoadVentasByCountryViewAsync(connection, "dbo.SAGDetalleVentasGT", "Vendedor", "MONTO", "GT", "GTQ", ano, mesInicio, mesFin, singleSeller, filterSet, ventas, cancellationToken);
 
         // 3. Cobros por país (SV: dbo.SAGCobros, GT: dbo.SAGCobrosGT) para evitar dbo.SAGCobrosRegional1 (que falla por dbo.SAGCobrosHN)
         var hasSvCobros = await TableExistsAsync(connection, "dbo.SAGCobros", cancellationToken);
@@ -188,6 +126,60 @@ GROUP BY RTRIM(ISNULL(Pais, 'GT')), RTRIM(ISNULL(IDVENDOR, '')), [YEAR], NUMMES;
         }
 
         return new RendimientoRealResultado(ventas, cobros);
+    }
+
+    private async Task LoadVentasByCountryViewAsync(
+        System.Data.Common.DbConnection connection,
+        string viewName,
+        string sellerColumn,
+        string amountColumn,
+        string paisCode,
+        string moneda,
+        int ano,
+        int mesInicio,
+        int mesFin,
+        string? singleSeller,
+        HashSet<string>? filterSet,
+        List<VentaMetaMensual> ventas,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var sellerClause = singleSeller is not null ? $" AND RTRIM({sellerColumn}) = @SingleSeller" : string.Empty;
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = $@"
+SELECT RTRIM(ISNULL({sellerColumn}, '')) AS CodVendedor,
+       RTRIM(ISNULL(DIVISION, '')) AS DivisionRaw,
+       ANO,
+       MES,
+       SUM(CASE WHEN RTRIM(ISNULL(TIPO, '')) = 'VEN' THEN ISNULL({amountColumn}, 0) ELSE 0 END) AS Ventas,
+       SUM(CASE WHEN RTRIM(ISNULL(TIPO, '')) = 'PRE' THEN ISNULL(PRESUPUESTO, 0) ELSE 0 END) AS Presupuesto
+FROM {viewName}
+WHERE ANO = @Ano AND MES BETWEEN @MesInicio AND @MesFin{sellerClause}
+GROUP BY RTRIM(ISNULL({sellerColumn}, '')), RTRIM(ISNULL(DIVISION, '')), ANO, MES;";
+            AddParam(cmd, "@Ano", ano);
+            AddParam(cmd, "@MesInicio", mesInicio);
+            AddParam(cmd, "@MesFin", mesFin);
+            if (singleSeller is not null) AddParam(cmd, "@SingleSeller", singleSeller);
+
+            using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var seller = reader.GetString(0).Trim();
+                if (filterSet is not null && !filterSet.Contains(seller)) continue;
+                var divCode = MapDivisionCode(reader.GetString(1));
+                ventas.Add(new VentaMetaMensual(
+                    paisCode, moneda, seller, divCode,
+                    Convert.ToInt32(reader.GetValue(2)),
+                    Convert.ToInt32(reader.GetValue(3)),
+                    Convert.ToDecimal(reader.GetValue(4)),
+                    Convert.ToDecimal(reader.GetValue(5))));
+            }
+        }
+        catch (DbException ex)
+        {
+            logger?.LogWarning(ex, "{ViewName} no pudo consultarse; se continúa sin esa fuente de ventas/presupuesto.", viewName);
+        }
     }
 
     private async Task LoadCobrosByCountryViewAsync(
