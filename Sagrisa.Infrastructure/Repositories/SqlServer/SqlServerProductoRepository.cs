@@ -13,7 +13,7 @@ public sealed class SqlServerProductoRepository(
     SagrisaDbContext db,
     ILogger<SqlServerProductoRepository>? logger = null) : IProductoRepository
 {
-    private static readonly TimeSpan NativeCatalogCacheTtl = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan NativeCatalogCacheTtl = TimeSpan.FromMinutes(10);
     private static readonly SemaphoreSlim NativeCatalogLock = new(1, 1);
     private static (string ScopeKey, DateTime ExpiresAtUtc, IReadOnlyList<Producto> Items)? _nativeCatalogCache;
 
@@ -187,13 +187,18 @@ public sealed class SqlServerProductoRepository(
 
             var combined = new List<Producto>();
             var hadFailure = false;
+            var loteSources = new List<(string ExistTable, string LoteTable, string? PaisCode)>();
 
+            // 1. Cargar catálogo base sin lotes (<500 ms en frío) para evitar timeouts de 26-30 s en el primer request
             foreach (var source in sources)
             {
+                if (!string.IsNullOrWhiteSpace(source.LoteTable))
+                    loteSources.Add((source.ExistTable, source.LoteTable, source.PaisCode));
+
                 try
                 {
-                    var sql = BuildProductSelectSql(source.ExistTable, source.LoteTable, source.PaisCode);
-                    var partItems = await db.Productos.FromSqlRaw(sql)
+                    var baseSql = BuildProductSelectSql(source.ExistTable, null, source.PaisCode);
+                    var partItems = await db.Productos.FromSqlRaw(baseSql)
                         .AsNoTracking()
                         .ToListAsync(cancellationToken);
                     combined.AddRange(partItems);
@@ -208,6 +213,14 @@ public sealed class SqlServerProductoRepository(
             var items = combined.OrderBy(x => x.Nombre).ToList();
             if (!hadFailure)
                 _nativeCatalogCache = (scopeKey, DateTime.UtcNow.Add(NativeCatalogCacheTtl), items);
+
+            // 2. Enriquecer lotes en background sin bloquear la respuesta inicial del usuario
+            if (!hadFailure && loteSources.Count > 0 && !string.IsNullOrWhiteSpace(conn.ConnectionString))
+            {
+                var connStr = conn.ConnectionString;
+                _ = Task.Run(() => EnrichCatalogLotsInBackgroundAsync(connStr, scopeKey, items, loteSources, logger));
+            }
+
             return items;
         }
         finally
@@ -260,6 +273,12 @@ public sealed class SqlServerProductoRepository(
 
         return !string.IsNullOrWhiteSpace(loteTable)
             ? $@"
+WITH LotesTop AS (
+    SELECT CodProducto, Bodega, LOTNUMBR, FechaVto,
+           ROW_NUMBER() OVER (PARTITION BY CodProducto, Bodega ORDER BY FechaVto DESC, SaldoLote DESC) AS rn
+    FROM {loteTable}
+    WHERE LOTNUMBR IS NOT NULL AND LOTNUMBR <> ''
+)
 SELECT
     CONVERT(uniqueidentifier, HASHBYTES('MD5', {hashInputExpr})) AS id,
     RTRIM(LTRIM(e.CodProducto))                                                 AS codigo,
@@ -285,15 +304,7 @@ SELECT
     CONVERT(bit, 1)                                                             AS activo,
     SYSUTCDATETIME()                                                            AS created_at
 FROM {existTable} e
-OUTER APPLY (
-    SELECT TOP 1 LOTNUMBR, FechaVto
-    FROM {loteTable} l
-    WHERE l.CodProducto = e.CodProducto
-      AND l.Bodega = e.Bodega
-      AND l.LOTNUMBR IS NOT NULL
-      AND l.LOTNUMBR <> ''
-    ORDER BY l.FechaVto DESC, l.SaldoLote DESC
-) l"
+LEFT JOIN LotesTop l ON l.CodProducto = e.CodProducto AND l.Bodega = e.Bodega AND l.rn = 1"
             : $@"
 SELECT
     CONVERT(uniqueidentifier, HASHBYTES('MD5', {hashInputExpr})) AS id,
@@ -320,6 +331,91 @@ SELECT
     CONVERT(bit, 1)                                                             AS activo,
     SYSUTCDATETIME()                                                            AS created_at
 FROM {existTable} e";
+    }
+
+    private static async Task EnrichCatalogLotsInBackgroundAsync(
+        string connectionString,
+        string scopeKey,
+        IReadOnlyList<Producto> baseItems,
+        IReadOnlyList<(string ExistTable, string LoteTable, string? PaisCode)> loteSources,
+        ILogger<SqlServerProductoRepository>? logger)
+    {
+        try
+        {
+            await using var conn = new Microsoft.Data.SqlClient.SqlConnection(connectionString);
+            await conn.OpenAsync();
+            var lotMap = new Dictionary<string, (string Lote, DateTime? FechaVto)>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var src in loteSources)
+            {
+                try
+                {
+                    await using var cmd = conn.CreateCommand();
+                    cmd.CommandTimeout = 25;
+                    cmd.CommandText = $@"
+WITH LotesTop AS (
+    SELECT RTRIM(LTRIM(CodProducto)) AS CodProducto,
+           RTRIM(LTRIM(ISNULL(Bodega, 'CENTRAL'))) AS Bodega,
+           RTRIM(LTRIM(LOTNUMBR)) AS LOTNUMBR,
+           FechaVto,
+           ROW_NUMBER() OVER (PARTITION BY RTRIM(LTRIM(CodProducto)), RTRIM(LTRIM(ISNULL(Bodega, 'CENTRAL'))) ORDER BY FechaVto DESC, SaldoLote DESC) AS rn
+    FROM {src.LoteTable}
+    WHERE LOTNUMBR IS NOT NULL AND RTRIM(LTRIM(LOTNUMBR)) <> ''
+)
+SELECT CodProducto, Bodega, LOTNUMBR, FechaVto FROM LotesTop WHERE rn = 1;";
+                    await using var reader = await cmd.ExecuteReaderAsync();
+                    while (await reader.ReadAsync())
+                    {
+                        var cod = reader.IsDBNull(0) ? string.Empty : reader.GetString(0).Trim();
+                        var bod = reader.IsDBNull(1) ? "CENTRAL" : reader.GetString(1).Trim();
+                        var lot = reader.IsDBNull(2) ? string.Empty : reader.GetString(2).Trim();
+                        var fvt = reader.IsDBNull(3) ? (DateTime?)null : reader.GetDateTime(3);
+                        if (!string.IsNullOrWhiteSpace(cod) && !string.IsNullOrWhiteSpace(lot))
+                        {
+                            var prefix = src.PaisCode ?? string.Empty;
+                            lotMap[$"{prefix}|{cod}|{bod}"] = (lot, fvt);
+                        }
+                    }
+                }
+                catch (DbException ex)
+                {
+                    logger?.LogWarning(ex, "Enriquecimiento de lotes en segundo plano omitido para {LoteTable}.", src.LoteTable);
+                }
+            }
+
+            if (lotMap.Count == 0) return;
+
+            var enriched = baseItems.Select(p =>
+            {
+                var key = $"{p.Pais ?? string.Empty}|{p.Codigo.Trim()}|{p.Bodega.Trim()}";
+                if (!lotMap.TryGetValue(key, out var info)) return p;
+                return new Producto
+                {
+                    Id = p.Id,
+                    Codigo = p.Codigo,
+                    Nombre = p.Nombre,
+                    Descripcion = p.Descripcion,
+                    Familia = p.Familia,
+                    Division = p.Division,
+                    Clase = p.Clase,
+                    FechaVencimiento = info.FechaVto ?? p.FechaVencimiento,
+                    Lote = info.Lote,
+                    Presentacion = p.Presentacion,
+                    Precio = p.Precio,
+                    Stock = p.Stock,
+                    Bodega = p.Bodega,
+                    Pais = p.Pais,
+                    Activo = p.Activo,
+                    CreatedAt = p.CreatedAt
+                };
+            }).ToList();
+
+            _nativeCatalogCache = (scopeKey, DateTime.UtcNow.Add(NativeCatalogCacheTtl), enriched);
+        }
+        catch (Exception ex)
+        {
+            logger?.LogWarning(ex, "Error en enriquecimiento de lotes en segundo plano.");
+        }
     }
 
     private static Task<bool> ObjectExistsAsync(

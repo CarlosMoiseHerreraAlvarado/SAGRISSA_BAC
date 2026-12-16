@@ -454,39 +454,35 @@ VALUES (
             query,
             matchedClientCodes);
 
+        var topLimit = Math.Clamp(offset + take, 1, 10000);
+        AddParam(cmd, "@TopLimit", topLimit);
         AddParam(cmd, "@Offset", offset);
         AddParam(cmd, "@Take", take);
 
-        var combinedSql = BuildCombinedUnionSql(hasActive, hasHistory, activeWhere, historyWhere);
+        var combinedSql = BuildCombinedUnionSql(hasActive, hasHistory, activeWhere, historyWhere, topLimit);
         cmd.CommandText = $@"
 WITH Combined AS (
 {combinedSql}
 )
-SELECT *, COUNT(*) OVER() AS __TotalCount
+SELECT *
 FROM Combined
 ORDER BY FechaPedido DESC, NumPedido DESC
 OFFSET @Offset ROWS FETCH NEXT @Take ROWS ONLY;";
 
         var list = new List<Pedido>();
-        int? totalCount = null;
         using (var reader = await cmd.ExecuteReaderAsync(cancellationToken))
         {
             while (await reader.ReadAsync(cancellationToken))
             {
                 list.Add(ReadOrderHeader(reader));
-                totalCount ??= Convert.ToInt32(reader.GetValue(15));
             }
         }
 
-        if (list.Count == 0)
-        {
-            var total = offset == 0
-                ? 0
-                : await CountCombinedOrdersAsync(conn, hasActive, hasHistory, sellerList, codCliente, query, matchedClientCodes, cancellationToken);
-            return (list, total);
-        }
+        var totalCount = (offset == 0 && list.Count < take)
+            ? list.Count
+            : await CountCombinedOrdersAsync(conn, hasActive, hasHistory, sellerList, codCliente, query, matchedClientCodes, cancellationToken);
 
-        return (list, totalCount ?? list.Count);
+        return (list, totalCount);
     }
 
     private static async Task<int> CountCombinedOrdersAsync(
@@ -539,18 +535,22 @@ OFFSET @Offset ROWS FETCH NEXT @Take ROWS ONLY;";
         return list;
     }
 
-    private static string BuildCombinedUnionSql(bool hasActive, bool hasHistory, string activeWhere, string historyWhere)
+    private static string BuildCombinedUnionSql(bool hasActive, bool hasHistory, string activeWhere, string historyWhere, int? topLimit = null)
     {
         var branches = new List<string>(2);
         if (hasActive)
-            branches.Add(BuildActiveSelectSql(activeWhere));
+            branches.Add(BuildActiveSelectSql(activeWhere, topLimit));
         if (hasHistory)
-            branches.Add(BuildHistorySelectSql(historyWhere, topOne: false));
+            branches.Add(BuildHistorySelectSql(historyWhere, topOne: false, topLimit: topLimit));
         return string.Join("\nUNION ALL\n", branches);
     }
 
-    private static string BuildActiveSelectSql(string whereClause) => $@"
-SELECT
+    private static string BuildActiveSelectSql(string whereClause, int? topLimit = null)
+    {
+        var topSql = topLimit.HasValue ? "TOP (@TopLimit) " : string.Empty;
+        var orderSql = topLimit.HasValue ? "\nORDER BY ISNULL(a.FechaPedido, ISNULL(a.FechHoraInsert, GETDATE())) DESC, a.NumPedido DESC" : string.Empty;
+        return $@"
+SELECT {topSql}
     a.NumPedido,
     RTRIM(ISNULL(a.CodCliente, '')) AS CodCliente,
     RTRIM(ISNULL(a.CodVendedor, '')) AS CodVendedor,
@@ -566,12 +566,15 @@ SELECT
     RTRIM(ISNULL(a.Origen, 'MOV')) AS Origen,
     RTRIM(ISNULL(a.estatus, 'Ap')) AS estatus,
     RTRIM(ISNULL(a.NumFactura, '')) AS NumFactura
-FROM dbo.PedidoEncabezado a{whereClause}";
+FROM dbo.PedidoEncabezado a{whereClause}{orderSql}";
+    }
 
-    private static string BuildHistorySelectSql(string whereClause, bool topOne)
+    private static string BuildHistorySelectSql(string whereClause, bool topOne, int? topLimit = null)
     {
-        var topSql = topOne ? "TOP (1) " : string.Empty;
-        var orderSql = topOne ? "\nORDER BY ISNULL(h.FechaPedido, h.FechHoraInsert) DESC, h.NumPedido DESC;" : string.Empty;
+        var topSql = topOne ? "TOP (1) " : (topLimit.HasValue ? "TOP (@TopLimit) " : string.Empty);
+        var orderSql = topOne
+            ? "\nORDER BY ISNULL(h.FechaPedido, h.FechHoraInsert) DESC, h.NumPedido DESC;"
+            : (topLimit.HasValue ? "\nORDER BY ISNULL(h.FechaPedido, ISNULL(h.FechHoraInsert, GETDATE())) DESC, h.NumPedido DESC" : string.Empty);
         return $@"
 SELECT {topSql}
     h.NumPedido,
