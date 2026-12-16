@@ -77,16 +77,61 @@ namespace Sagrisa.Infrastructure.Repositories
 
         public Task<Cobro?> ObtenerPorIdAsync(Guid id, CancellationToken cancellationToken = default)
         {
-            var cobro = _cobros.FirstOrDefault(c => c.Id == id);
-            return Task.FromResult(cobro);
+            lock (_sync)
+            {
+                var cobro = _cobros.FirstOrDefault(c => c.Id == id);
+                return Task.FromResult(cobro);
+            }
+        }
+
+        public Task<CalenReciboResult?> ObtenerReciboRegistradoAsync(Guid idempotencyId, CancellationToken cancellationToken = default)
+        {
+            lock (_sync)
+            {
+                var existing = _cobros.FirstOrDefault(c => c.Id == idempotencyId);
+                if (existing is null)
+                    return Task.FromResult<CalenReciboResult?>(null);
+
+                var corr = ExtractCorrelativo(existing.Referencia) ?? existing.Referencia ?? "CI000000";
+                var related = _cobros
+                    .Where(c => c.Referencia != null && c.Referencia.StartsWith($"{corr}|", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                return Task.FromResult<CalenReciboResult?>(new CalenReciboResult(corr, true, related.Count > 0 ? related : [existing]));
+            }
         }
 
         public Task<Cobro?> BuscarDuplicadoAsync(Guid? id, Guid facturaId, string? referencia, CancellationToken cancellationToken = default)
         {
-            var found = _cobros.FirstOrDefault(x =>
-                (id.HasValue && x.Id == id.Value) ||
-                (!string.IsNullOrWhiteSpace(referencia) && x.FacturaId == facturaId && string.Equals(x.Referencia, referencia.Trim(), StringComparison.OrdinalIgnoreCase)));
-            return Task.FromResult(found);
+            lock (_sync)
+            {
+                var found = _cobros.FirstOrDefault(x =>
+                    (id.HasValue && x.Id == id.Value) ||
+                    (!string.IsNullOrWhiteSpace(referencia) && x.FacturaId == facturaId && string.Equals(x.Referencia, referencia.Trim(), StringComparison.OrdinalIgnoreCase)));
+                return Task.FromResult(found);
+            }
+        }
+
+        public Task<IReadOnlyDictionary<string, decimal>> ObtenerAbonosEnTransitoPorClienteAsync(string codCliente, CancellationToken cancellationToken = default)
+        {
+            var result = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrWhiteSpace(codCliente))
+                return Task.FromResult<IReadOnlyDictionary<string, decimal>>(result);
+
+            var trimmed = codCliente.Trim();
+            lock (_sync)
+            {
+                foreach (var c in _cobros)
+                {
+                    if (c.Status == PaymentStatus.Rejected) continue;
+                    if (!string.Equals(c.CodCliente?.Trim(), trimmed, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (string.IsNullOrWhiteSpace(c.NumFactura) || c.Monto <= 0m) continue;
+
+                    var key = c.NumFactura.Trim();
+                    result[key] = decimal.Round(result.GetValueOrDefault(key) + c.Monto, 2, MidpointRounding.AwayFromZero);
+                }
+            }
+
+            return Task.FromResult<IReadOnlyDictionary<string, decimal>>(result);
         }
 
         public Task<Cobro> CrearAsync(Cobro cobro, CancellationToken cancellationToken = default)

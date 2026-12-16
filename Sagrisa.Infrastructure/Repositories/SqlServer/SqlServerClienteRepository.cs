@@ -1,7 +1,10 @@
 ﻿using System.Data;
 using System.Data.Common;
+using System.Globalization;
+using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Sagrisa.Application.DTOs.Facturas;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
@@ -122,15 +125,7 @@ public sealed class SqlServerClienteRepository(
     public async Task<bool> ActualizarDeudaAsync(string codCliente, decimal montoPagado, CancellationToken cancellationToken = default)
     {
         if (db.Database.IsSqlServer())
-        {
-            var conn = db.Database.GetDbConnection();
-            if (conn.State != ConnectionState.Open)
-                await conn.OpenAsync(cancellationToken);
-
-            // En Movil virgen (0% DDL), dbo.clientes no es tabla escribible; Dynamics GP actualiza saldos vía CalenReportCobros.
-            if (!await ObjectExistsAsync(conn, "dbo.clientes", "U", cancellationToken))
-                return true;
-        }
+            return true;
 
         var cliente = await db.Clientes.FirstOrDefaultAsync(x => x.CodCliente == codCliente.Trim(), cancellationToken);
         if (cliente is null) return false;
@@ -140,6 +135,130 @@ public sealed class SqlServerClienteRepository(
         await db.SaveChangesAsync(cancellationToken);
         _nativeClientesCache = null;
         return true;
+    }
+
+    public async Task<ClienteResumenFinancieroDto?> ObtenerResumenFinancieroAsync(string codCliente, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(codCliente)) return null;
+        var map = await ObtenerResumenFinancieroPorClientesAsync([codCliente.Trim()], cancellationToken);
+        return map.TryGetValue(codCliente.Trim(), out var item) ? item : null;
+    }
+
+    public async Task<IReadOnlyDictionary<string, ClienteResumenFinancieroDto>> ObtenerResumenFinancieroPorClientesAsync(
+        IReadOnlyCollection<string>? codClientes = null,
+        CancellationToken cancellationToken = default)
+    {
+        var result = new Dictionary<string, ClienteResumenFinancieroDto>(StringComparer.OrdinalIgnoreCase);
+        if (!db.Database.IsSqlServer())
+            return result;
+
+        var conn = db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+            await conn.OpenAsync(cancellationToken);
+
+        if (!await SqlObjectMetadataCache.CanSelectAsync(conn, "dbo.SAGSaldosCXCMovilSV", cancellationToken))
+            return result;
+
+        var normalized = codClientes?
+            .Where(c => !string.IsNullOrWhiteSpace(c))
+            .Select(c => c.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (codClientes is not null && (normalized is null || normalized.Count == 0))
+            return result;
+
+        var whereClause = string.Empty;
+        if (normalized is { Count: 1 })
+            whereClause = "WHERE RTRIM(LTRIM(CodCliente)) = @cli";
+        else if (normalized is { Count: > 1 })
+            whereClause = "WHERE RTRIM(LTRIM(CodCliente)) IN (SELECT value FROM STRING_SPLIT(@csv, ','))";
+
+        try
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $@"
+SELECT
+    RTRIM(LTRIM(CodCliente)) AS CodCliente,
+    MAX(RTRIM(LTRIM(ISNULL(NomCliente, '')))) AS NomCliente,
+    MAX(ISNULL(UltimoPago, 0)) AS UltimoPago,
+    MAX(FUltimoPAgo) AS FUltimoPAgo,
+    MAX(ISNULL(PDiasPago, 0)) AS PDiasPago,
+    MAX(ISNULL(UltimaFactura, 0)) AS UltimaFactura,
+    MAX(FUltimaFactura) AS FUltimaFactura,
+    MAX(RTRIM(LTRIM(ISNULL(TCredito, '')))) AS TCredito,
+    SUM(ISNULL(De0a30Dias, 0)) AS De0a30,
+    SUM(ISNULL(De31a60Dias, 0)) AS De31a60,
+    SUM(ISNULL(De61a90Dias, 0)) AS De61a90,
+    SUM(ISNULL(De91a120Dias, 0)) AS De91a120,
+    SUM(ISNULL(MasDe120Dias, 0)) AS Mas120,
+    SUM(ISNULL(Saldo, 0)) AS TotalDeuda,
+    SUM(CASE WHEN ISNULL(Saldo, 0) > 0 THEN 1 ELSE 0 END) AS FacturasAbiertas
+FROM dbo.SAGSaldosCXCMovilSV
+{whereClause}
+GROUP BY RTRIM(LTRIM(CodCliente));";
+            if (normalized is { Count: 1 })
+            {
+                var p = cmd.CreateParameter();
+                p.ParameterName = "@cli";
+                p.Value = normalized[0];
+                cmd.Parameters.Add(p);
+            }
+            else if (normalized is { Count: > 1 })
+            {
+                var p = cmd.CreateParameter();
+                p.ParameterName = "@csv";
+                p.Value = string.Join(",", normalized);
+                cmd.Parameters.Add(p);
+            }
+
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var code = reader.IsDBNull(0) ? string.Empty : reader.GetString(0).Trim();
+                if (string.IsNullOrWhiteSpace(code)) continue;
+
+                var nom = reader.IsDBNull(1) ? code : reader.GetString(1).Trim();
+                var ultPago = reader.IsDBNull(2) ? 0m : Convert.ToDecimal(reader.GetValue(2), CultureInfo.InvariantCulture);
+                var fUltPago = reader.IsDBNull(3) ? string.Empty : Convert.ToDateTime(reader.GetValue(3), CultureInfo.InvariantCulture).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                var pDias = reader.IsDBNull(4) ? 0 : Convert.ToInt32(reader.GetValue(4), CultureInfo.InvariantCulture);
+                var ultFac = reader.IsDBNull(5) ? 0m : Convert.ToDecimal(reader.GetValue(5), CultureInfo.InvariantCulture);
+                var fUltFac = reader.IsDBNull(6) ? string.Empty : Convert.ToDateTime(reader.GetValue(6), CultureInfo.InvariantCulture).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                var tCred = reader.IsDBNull(7) ? string.Empty : reader.GetString(7).Trim();
+                var diasCred = ParseCreditDays(tCred);
+
+                result[code] = new ClienteResumenFinancieroDto(
+                    code,
+                    nom,
+                    decimal.Round(ultPago, 2, MidpointRounding.AwayFromZero),
+                    fUltPago,
+                    pDias,
+                    decimal.Round(ultFac, 2, MidpointRounding.AwayFromZero),
+                    fUltFac,
+                    tCred,
+                    diasCred,
+                    decimal.Round(reader.IsDBNull(8) ? 0m : Convert.ToDecimal(reader.GetValue(8), CultureInfo.InvariantCulture), 2, MidpointRounding.AwayFromZero),
+                    decimal.Round(reader.IsDBNull(9) ? 0m : Convert.ToDecimal(reader.GetValue(9), CultureInfo.InvariantCulture), 2, MidpointRounding.AwayFromZero),
+                    decimal.Round(reader.IsDBNull(10) ? 0m : Convert.ToDecimal(reader.GetValue(10), CultureInfo.InvariantCulture), 2, MidpointRounding.AwayFromZero),
+                    decimal.Round(reader.IsDBNull(11) ? 0m : Convert.ToDecimal(reader.GetValue(11), CultureInfo.InvariantCulture), 2, MidpointRounding.AwayFromZero),
+                    decimal.Round(reader.IsDBNull(12) ? 0m : Convert.ToDecimal(reader.GetValue(12), CultureInfo.InvariantCulture), 2, MidpointRounding.AwayFromZero),
+                    decimal.Round(reader.IsDBNull(13) ? 0m : Convert.ToDecimal(reader.GetValue(13), CultureInfo.InvariantCulture), 2, MidpointRounding.AwayFromZero),
+                    reader.IsDBNull(14) ? 0 : Convert.ToInt32(reader.GetValue(14), CultureInfo.InvariantCulture));
+            }
+        }
+        catch (DbException ex)
+        {
+            logger?.LogWarning(ex, "No pudo consultarse resumen financiero desde dbo.SAGSaldosCXCMovilSV.");
+        }
+
+        return result;
+    }
+
+    private static int ParseCreditDays(string? tCredito)
+    {
+        if (string.IsNullOrWhiteSpace(tCredito)) return 0;
+        var m = Regex.Match(tCredito, @"\d+");
+        return m.Success && int.TryParse(m.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var days) ? days : 0;
     }
 
     private async Task<IReadOnlyList<Cliente>?> TryGetNativeClientesAsync(CancellationToken cancellationToken)
@@ -165,13 +284,11 @@ public sealed class SqlServerClienteRepository(
             if (cached is not null && cached.Value.ScopeKey == scopeKey && cached.Value.ExpiresAtUtc > now)
                 return cached.Value.Items;
 
-            var svSource = await ResolveSelectableAsync(conn, cancellationToken, "dbo.TClientes", "dbo.ClientesSV");
-            var gtSource = await ResolveSelectableAsync(conn, cancellationToken, "dbo.TClientesGT", "dbo.ClientesGT");
+            var svSource = await CanSelectAsync(conn, "dbo.ClientesSV", cancellationToken) ? "dbo.ClientesSV" : null;
+            var gtSource = await CanSelectAsync(conn, "dbo.ClientesGT", cancellationToken) ? "dbo.ClientesGT" : null;
             if (svSource is null && gtSource is null)
             {
-                return await ObjectExistsAsync(conn, "dbo.clientes", "U", cancellationToken)
-                    ? null
-                    : Array.Empty<Cliente>();
+                return Array.Empty<Cliente>();
             }
 
             var combined = new List<Cliente>();
@@ -230,8 +347,8 @@ public sealed class SqlServerClienteRepository(
         if (conn.State != ConnectionState.Open)
             await conn.OpenAsync(cancellationToken);
 
-        var svSource = await ResolveSelectableAsync(conn, cancellationToken, "dbo.TClientes", "dbo.ClientesSV");
-        var gtSource = await ResolveSelectableAsync(conn, cancellationToken, "dbo.TClientesGT", "dbo.ClientesGT");
+        var svSource = await CanSelectAsync(conn, "dbo.ClientesSV", cancellationToken) ? "dbo.ClientesSV" : null;
+        var gtSource = await CanSelectAsync(conn, "dbo.ClientesGT", cancellationToken) ? "dbo.ClientesGT" : null;
         if (svSource is null && gtSource is null)
             return db.Clientes.AsNoTracking();
 
@@ -273,23 +390,9 @@ SELECT
 FROM {tableName} c
 WHERE ISNULL(c.INACTIVE, 0) <> 1 AND ISNULL(c.HOLD, 0) <> 1";
 
-    private static async Task<string?> ResolveSelectableAsync(
-        System.Data.Common.DbConnection conn,
-        CancellationToken cancellationToken,
-        params string[] candidates)
-    {
-        foreach (var candidate in candidates)
-        {
-            if (await SqlObjectMetadataCache.CanSelectAsync(conn, candidate, cancellationToken))
-                return candidate;
-        }
-        return null;
-    }
-
-    private static Task<bool> ObjectExistsAsync(
+    private static Task<bool> CanSelectAsync(
         System.Data.Common.DbConnection conn,
         string objectName,
-        string? objectType,
         CancellationToken cancellationToken)
-        => SqlObjectMetadataCache.ExistsAsync(conn, objectName, objectType, cancellationToken);
+        => SqlObjectMetadataCache.CanSelectAsync(conn, objectName, cancellationToken);
 }

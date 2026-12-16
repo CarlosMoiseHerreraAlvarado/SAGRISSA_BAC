@@ -71,7 +71,7 @@ public sealed class SqlServerMetaRepository(
         if (await TableExistsAsync(connection, "dbo.SAGDetalleVentasGT", cancellationToken))
             await LoadVentasByCountryViewAsync(connection, "dbo.SAGDetalleVentasGT", "Vendedor", "MONTO", "GT", "GTQ", ano, mesInicio, mesFin, singleSeller, filterSet, ventas, cancellationToken);
 
-        // 3. Cobros por país (SV: dbo.SAGCobros, GT: dbo.SAGCobrosGT) para evitar dbo.SAGCobrosRegional1 (que falla por dbo.SAGCobrosHN)
+        // 3. Cobros por país (SV: dbo.SAGCobros, GT: dbo.SAGCobrosGT)
         var hasSvCobros = await TableExistsAsync(connection, "dbo.SAGCobros", cancellationToken);
         var hasGtCobros = await TableExistsAsync(connection, "dbo.SAGCobrosGT", cancellationToken);
 
@@ -80,50 +80,6 @@ public sealed class SqlServerMetaRepository(
 
         if (hasGtCobros)
             await LoadCobrosByCountryViewAsync(connection, "dbo.SAGCobrosGT", "GT", "GTQ", ano, mesInicio, mesFin, singleSeller, filterSet, cobros, cancellationToken);
-
-        if (!hasSvCobros && !hasGtCobros && await TableExistsAsync(connection, "dbo.SAGCobrosRegional1", cancellationToken))
-        {
-            try
-            {
-                var sellerClause = singleSeller is not null ? " AND RTRIM(IDVENDOR) = @SingleSeller" : string.Empty;
-                using var cmd = connection.CreateCommand();
-                cmd.CommandText = $@"
-SELECT RTRIM(ISNULL(Pais, 'GT')) AS Pais,
-       RTRIM(ISNULL(IDVENDOR, '')) AS CodVendedor,
-       [YEAR] AS Ano,
-       NUMMES AS Mes,
-       SUM(ISNULL(TotalCobrado, 0)) AS Cobros,
-       SUM(ISNULL(Presupuesto, 0)) AS PresupuestoCobros
-FROM dbo.SAGCobrosRegional1
-WHERE [YEAR] = @Ano AND NUMMES BETWEEN @MesInicio AND @MesFin{sellerClause}
-GROUP BY RTRIM(ISNULL(Pais, 'GT')), RTRIM(ISNULL(IDVENDOR, '')), [YEAR], NUMMES;";
-                AddParam(cmd, "@Ano", ano);
-                AddParam(cmd, "@MesInicio", mesInicio);
-                AddParam(cmd, "@MesFin", mesFin);
-                if (singleSeller is not null) AddParam(cmd, "@SingleSeller", singleSeller);
-
-                using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-                while (await reader.ReadAsync(cancellationToken))
-                {
-                    var pais = reader.GetString(0).Trim().ToUpperInvariant();
-                    var seller = reader.GetString(1).Trim();
-                    if (filterSet is not null && !filterSet.Contains(seller)) continue;
-                    var moneda = pais.StartsWith("GT") ? "GTQ" : "USD";
-                    cobros.Add(new CobroMetaMensual(
-                        pais.StartsWith("GT") ? "GT" : "SV",
-                        moneda,
-                        seller,
-                        Convert.ToInt32(reader.GetValue(2)),
-                        Convert.ToInt32(reader.GetValue(3)),
-                        Convert.ToDecimal(reader.GetValue(4)),
-                        Convert.ToDecimal(reader.GetValue(5))));
-                }
-            }
-            catch (DbException ex)
-            {
-                logger?.LogWarning(ex, "dbo.SAGCobrosRegional1 no pudo consultarse por dependencias rotas; se continúa sin metas de cobro regionales.");
-            }
-        }
 
         return new RendimientoRealResultado(ventas, cobros);
     }

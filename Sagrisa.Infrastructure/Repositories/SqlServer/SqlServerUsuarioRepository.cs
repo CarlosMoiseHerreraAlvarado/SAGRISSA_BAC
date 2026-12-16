@@ -303,8 +303,8 @@ FROM RawStaff;";
 
     public static string BuildNativeClientSelectSql(bool hasSv, bool hasGt, bool filterByIdentifier)
         => BuildNativeClientSelectSql(
-            hasSv ? "dbo.TClientes" : null,
-            hasGt ? "dbo.TClientesGT" : null,
+            hasSv ? "dbo.ClientesSV" : null,
+            hasGt ? "dbo.ClientesGT" : null,
             filterByIdentifier);
 
     public static string BuildNativeClientSelectSql(string? svTableName, string? gtTableName, bool filterByIdentifier)
@@ -472,17 +472,13 @@ WHERE w.Password IS NOT NULL AND LTRIM(RTRIM(w.Password)) <> ''{idFilterSql};";
         System.Data.Common.DbConnection conn,
         CancellationToken cancellationToken)
     {
-        var svTable = await SqlObjectMetadataCache.CanSelectAsync(conn, "dbo.TClientes", cancellationToken)
-            ? "dbo.TClientes"
-            : (await SqlObjectMetadataCache.CanSelectAsync(conn, "dbo.ClientesSV", cancellationToken)
-                ? "dbo.ClientesSV"
-                : null);
+        var svTable = await SqlObjectMetadataCache.CanSelectAsync(conn, "dbo.ClientesSV", cancellationToken)
+            ? "dbo.ClientesSV"
+            : null;
 
-        var gtTable = await SqlObjectMetadataCache.CanSelectAsync(conn, "dbo.TClientesGT", cancellationToken)
-            ? "dbo.TClientesGT"
-            : (await SqlObjectMetadataCache.CanSelectAsync(conn, "dbo.ClientesGT", cancellationToken)
-                ? "dbo.ClientesGT"
-                : null);
+        var gtTable = await SqlObjectMetadataCache.CanSelectAsync(conn, "dbo.ClientesGT", cancellationToken)
+            ? "dbo.ClientesGT"
+            : null;
 
         return (svTable, gtTable);
     }

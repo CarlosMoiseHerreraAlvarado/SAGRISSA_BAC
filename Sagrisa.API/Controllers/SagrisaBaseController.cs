@@ -54,19 +54,25 @@ namespace Sagrisa.API.Controllers
                 return null;
             }
 
-            var customers = (await clienteRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
             if (DivisionScopeHelper.IsCustomer(CurrentUserRole))
             {
+                var customers = (await clienteRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
                 var own = customers.FirstOrDefault(x =>
                     string.Equals(x.Dui, CurrentUserDui, StringComparison.OrdinalIgnoreCase) ||
                     (CurrentUserId.HasValue && x.ProfileId == CurrentUserId));
-                return own is null
-                    ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-                    : new HashSet<string>([own.CodCliente], StringComparer.OrdinalIgnoreCase);
+                if (own is not null)
+                    return new HashSet<string>([own.CodCliente], StringComparer.OrdinalIgnoreCase);
+
+                // Respaldo para clientes en HOLD = 1 en GP: ClientesSV/GT los filtra, pero el JWT autenticado conserva su CodCliente en CurrentUserDui.
+                if (!string.IsNullOrWhiteSpace(CurrentUserDui))
+                    return new HashSet<string>([CurrentUserDui.Trim()], StringComparer.OrdinalIgnoreCase);
+
+                return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             }
 
+            var allCustomers = (await clienteRepository.ObtenerTodosAsync(cancellationToken)) ?? [];
             var sellers = await GetScopedSellerCodesAsync(usuarioRepository, cancellationToken);
-            return customers
+            return allCustomers
                 .Where(x => x.Vendedor is not null && sellers.Contains(x.Vendedor))
                 .Select(x => x.CodCliente)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);

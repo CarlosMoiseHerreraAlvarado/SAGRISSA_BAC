@@ -13,5 +13,7 @@ namespace Sagrisa.Application.Interfaces.Repositories
         Task<Factura?> ObtenerPorIdAsync(Guid id, CancellationToken cancellationToken = default);
         Task<bool> AplicarPagoAsync(Guid facturaId, decimal monto, CancellationToken cancellationToken = default);
         Task<IReadOnlyCollection<FacturaItemDto>> ObtenerItemsPorFacturaAsync(string numFactura, CancellationToken cancellationToken = default);
+        Task<FacturaEnriquecidaDto?> ObtenerDetalleEnriquecidoAsync(Factura factura, CancellationToken cancellationToken = default)
+            => Task.FromResult<FacturaEnriquecidaDto?>(null);
     }
 }

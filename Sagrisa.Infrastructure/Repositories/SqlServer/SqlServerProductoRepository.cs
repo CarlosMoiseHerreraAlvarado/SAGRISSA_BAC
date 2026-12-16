@@ -221,15 +221,6 @@ public sealed class SqlServerProductoRepository(
         CancellationToken cancellationToken)
     {
         var sources = new List<(string ExistTable, string? LoteTable, string? PaisCode)>(2);
-        if (await ObjectExistsAsync(conn, "dbo.SAGMovilExistencias", cancellationToken))
-        {
-            var lote = await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasLote", cancellationToken)
-                ? "dbo.SAGMovilExistenciasLote"
-                : null;
-            sources.Add(("dbo.SAGMovilExistencias", lote, null));
-            return sources;
-        }
-
         if (await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasSV", cancellationToken))
         {
             var loteSv = await ObjectExistsAsync(conn, "dbo.SAGMovilExistenciasLoteSV", cancellationToken)

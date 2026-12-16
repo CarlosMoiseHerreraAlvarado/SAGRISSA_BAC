@@ -1008,9 +1008,6 @@ WHERE CodCliente = @CodCliente
         string? pais,
         CancellationToken cancellationToken)
     {
-        if (await CanSelectAsync(conn, "dbo.SAGMovilExistencias", cancellationToken, dbTx))
-            return ["dbo.SAGMovilExistencias"];
-
         var isGt = string.Equals(pais?.Trim(), "GUATEMALA", StringComparison.OrdinalIgnoreCase);
         var preferred = isGt ? "dbo.SAGMovilExistenciasGT" : "dbo.SAGMovilExistenciasSV";
         var secondary = isGt ? "dbo.SAGMovilExistenciasSV" : "dbo.SAGMovilExistenciasGT";

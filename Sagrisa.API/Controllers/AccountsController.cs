@@ -1,9 +1,9 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Sagrisa.API.Helpers;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Enums;
 using System.Globalization;
-using System.Text;
 
 namespace Sagrisa.API.Controllers;
 
@@ -68,8 +68,43 @@ public sealed class AccountsController(
         if (!scope.Allowed) return Forbid();
         var data = await BuildSummary(scope.CustomerCodes, scope.SingleCustomerCode, cancellationToken);
         var label = scope.SingleCustomerCode ?? (string.Equals(CurrentUserRole, "Vendedor", StringComparison.OrdinalIgnoreCase) ? $"Cartera Vendedor {CurrentUserCodVendedor}" : "Cartera Consolidada");
-        var content = $"SAGRISA - ESTADO DE CUENTA\nCliente: {label}\nTotal adeudado: {data.TotalDebt:0.00}\nFacturas pendientes: {data.PendingInvoices}";
-        return File(BuildPdf(content), "application/pdf", "SAGRISA_estado_de_cuenta.pdf");
+        var sym = (scope.SingleCustomerCode ?? string.Empty).StartsWith("GT", StringComparison.OrdinalIgnoreCase) ? "Q" : "$";
+        var lines = new List<string>
+        {
+            $"Cuenta:            {label}",
+            $"Total adeudado:    {sym}{data.TotalDebt:0.00}",
+            $"Linea de credito:  {sym}{data.CreditLine:0.00}   Disponible: {sym}{data.AvailableCredit:0.00}",
+            $"Plazo credito:     {(data.CreditTerm > 0 ? $"{data.CreditTerm} dias" : "-")}   Prom. dias pago: {data.DaysToPay} dias",
+            $"Ultimo pago:       {sym}{data.LastPayment:0.00}" + (string.IsNullOrWhiteSpace(data.LastPaymentDate) ? string.Empty : $" ({data.LastPaymentDate})"),
+            $"Facturas abiertas: {data.PendingInvoices}   Pedidos abiertos: {data.OpenOrders}",
+            string.Empty,
+            "ANTIGUEDAD DE SALDOS:",
+            new string('-', 80)
+        };
+        foreach (var ag in data.Aging)
+            lines.Add($"  {ag.Range,-18}: {sym}{ag.Amount:0.00}");
+
+        if (!string.IsNullOrWhiteSpace(scope.SingleCustomerCode))
+        {
+            var facturas = (await facturaRepository.ObtenerPaginadoAsync(1, 50, scope.SingleCustomerCode, cancellationToken)).Items
+                .Where(x => x.Saldo > 0)
+                .OrderBy(x => x.FechaVencimiento)
+                .ToList();
+            if (facturas.Count > 0)
+            {
+                lines.Add(string.Empty);
+                lines.Add("FACTURAS CON SALDO PENDIENTE:");
+                lines.Add(new string('-', 80));
+                foreach (var f in facturas)
+                    lines.Add($"  {f.NumFactura,-16} Vence: {f.FechaVencimiento:yyyy-MM-dd}   Saldo: {sym}{f.Saldo,10:0.00}");
+            }
+        }
+
+        var pdfBytes = InstantPdfBuilder.BuildReportPdf(
+            "SAGRISA - ESTADO DE CUENTA",
+            "Reporte informativo generado al instante sin modificar base de datos",
+            lines);
+        return File(pdfBytes, "application/pdf", "SAGRISA_estado_de_cuenta.pdf");
     }
 
     private async Task<(bool Allowed, HashSet<string>? CustomerCodes, string? SingleCustomerCode)> ResolveAccountScope(string? requested, CancellationToken cancellationToken)
@@ -78,7 +113,13 @@ public sealed class AccountsController(
         if (string.Equals(CurrentUserRole, "Cliente", StringComparison.OrdinalIgnoreCase))
         {
             var own = customers.FirstOrDefault(x => string.Equals(x.Dui, CurrentUserDui, StringComparison.OrdinalIgnoreCase) || (CurrentUserId.HasValue && x.ProfileId == CurrentUserId));
-            return own is null ? (false, null, null) : (true, [own.CodCliente], own.CodCliente);
+            if (own is not null)
+                return (true, [own.CodCliente], own.CodCliente);
+
+            if (!string.IsNullOrWhiteSpace(CurrentUserDui))
+                return (true, [CurrentUserDui.Trim()], CurrentUserDui.Trim());
+
+            return (false, null, null);
         }
         if (!string.IsNullOrWhiteSpace(requested))
         {
@@ -110,8 +151,48 @@ public sealed class AccountsController(
             facturas = (await facturaRepository.ObtenerPaginadoAsync(1, 500, singleCustomerCode, cancellationToken)).Items;
             pedidos = (await pedidoRepository.ObtenerPaginadoAsync(1, 500, null, singleCustomerCode, cancellationToken)).Items;
             var cliente = await clienteRepository.ObtenerPorCodigoAsync(singleCustomerCode, cancellationToken);
+            var fin = await clienteRepository.ObtenerResumenFinancieroAsync(singleCustomerCode, cancellationToken);
             creditLine = cliente?.MontoCredito ?? 0;
             pagos = (await cobroRepository.ObtenerPaginadoAsync(1, 500, singleCustomerCode, null, cancellationToken)).Items.Where(x => x.Status == PaymentStatus.Applied).OrderByDescending(x => x.CreatedAt).ToList();
+
+            var todaySingle = DateTime.UtcNow.Date;
+            var overdueSingle = facturas.Where(x => x.Saldo > 0 && x.FechaVencimiento.Date < todaySingle).ToList();
+            var agingSingle = fin is not null && (fin.TotalDeuda > 0 || fin.De0a30Dias + fin.De31a60Dias + fin.De61a90Dias + fin.De91a120Dias + fin.MasDe120Dias > 0)
+                ? new[]
+                {
+                    new AgingItem("Actual (0-30 d)", fin.De0a30Dias),
+                    new AgingItem("31-60 días", fin.De31a60Dias),
+                    new AgingItem("61-90 días", fin.De61a90Dias),
+                    new AgingItem("91-120 días", fin.De91a120Dias),
+                    new AgingItem("+120 días", fin.MasDe120Dias)
+                }
+                : new[]
+                {
+                    new AgingItem("Actual", facturas.Where(x => x.Saldo > 0 && x.FechaVencimiento.Date >= todaySingle).Sum(x => x.Saldo)),
+                    new AgingItem("1-30 días", overdueSingle.Where(x => (todaySingle - x.FechaVencimiento.Date).Days <= 30).Sum(x => x.Saldo)),
+                    new AgingItem("31-60 días", overdueSingle.Where(x => { var d = (todaySingle - x.FechaVencimiento.Date).Days; return d > 30 && d <= 60; }).Sum(x => x.Saldo)),
+                    new AgingItem("+60 días", overdueSingle.Where(x => (todaySingle - x.FechaVencimiento.Date).Days > 60).Sum(x => x.Saldo))
+                };
+
+            var totalDebtSingle = fin is not null && fin.TotalDeuda > 0 ? fin.TotalDeuda : facturas.Sum(x => Math.Max(0, x.Saldo));
+            var lastPaySingle = fin is not null && fin.UltimoPago > 0 ? fin.UltimoPago : pagos.FirstOrDefault()?.Monto ?? 0;
+            var lastPayDateSingle = fin is not null && !string.IsNullOrWhiteSpace(fin.FechaUltimoPago)
+                ? fin.FechaUltimoPago
+                : pagos.FirstOrDefault()?.CreatedAt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? string.Empty;
+            var daysToPaySingle = fin?.PromedioDiasPago ?? 0;
+            var creditTermSingle = fin?.DiasCredito ?? 0;
+
+            return new AccountSummary(
+                totalDebtSingle,
+                Math.Max(0, creditLine - totalDebtSingle),
+                facturas.Count(x => x.Saldo > 0),
+                pedidos.Count(x => !string.Equals(x.Estatus, "Entregado", StringComparison.OrdinalIgnoreCase)),
+                daysToPaySingle,
+                creditTermSingle,
+                lastPaySingle,
+                lastPayDateSingle,
+                creditLine,
+                agingSingle);
         }
         else if (customerCodes is not null)
         {
@@ -145,14 +226,6 @@ public sealed class AccountsController(
         return new AccountSummary(totalDebt, Math.Max(0, creditLine - totalDebt), facturas.Count(x => x.Saldo > 0), pedidos.Count(x => !string.Equals(x.Estatus, "Entregado", StringComparison.OrdinalIgnoreCase)), 0, 0, pagos.FirstOrDefault()?.Monto ?? 0, pagos.FirstOrDefault()?.CreatedAt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? string.Empty, creditLine, aging);
     }
 
-    private static byte[] BuildPdf(string text)
-    {
-        var escaped = text.Replace("\\", "\\\\").Replace("(", "\\(").Replace(")", "\\)").Replace("\n", ") Tj T* (");
-        var objects = new[] { "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", $"<< /Length {escaped.Length + 45} >>\nstream\nBT /F1 11 Tf 50 740 Td 14 TL ({escaped}) Tj ET\nendstream" };
-        using var stream = new MemoryStream(); using var writer = new StreamWriter(stream, Encoding.ASCII, 1024, true); writer.Write("%PDF-1.4\n"); writer.Flush(); var offsets = new List<long> { 0 };
-        foreach (var (value, index) in objects.Select((value, index) => (value, index))) { offsets.Add(stream.Position); writer.Write($"{index + 1} 0 obj\n{value}\nendobj\n"); writer.Flush(); }
-        var xref = stream.Position; writer.Write($"xref\n0 {objects.Length + 1}\n0000000000 65535 f \n"); foreach (var offset in offsets.Skip(1)) writer.Write($"{offset:0000000000} 00000 n \n"); writer.Write($"trailer\n<< /Size {objects.Length + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"); writer.Flush(); return stream.ToArray();
-    }
     private sealed record AgingItem(string Range, decimal Amount);
     private sealed record AccountSummary(decimal TotalDebt, decimal AvailableCredit, int PendingInvoices, int OpenOrders, int DaysToPay, int CreditTerm, decimal LastPayment, string LastPaymentDate, decimal CreditLine, AgingItem[] Aging);
 }

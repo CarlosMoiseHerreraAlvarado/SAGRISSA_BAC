@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using Sagrisa.Application.DTOs.Cobros;
 using Sagrisa.Domain.Common;
 
 namespace Sagrisa.API.Middlewares
@@ -38,6 +39,8 @@ namespace Sagrisa.API.Middlewares
 
             var (statusCode, mensaje) = ex switch
             {
+                CobroSaldoInsuficienteException => (HttpStatusCode.BadRequest, ex.Message),
+                CobroEnProcesoException => (HttpStatusCode.Conflict, ex.Message),
                 ArgumentException => (HttpStatusCode.BadRequest, ex.Message),
                 KeyNotFoundException => (HttpStatusCode.NotFound, ex.Message),
                 UnauthorizedAccessException => (HttpStatusCode.Unauthorized, "Acceso no autorizado."),
@@ -46,7 +49,7 @@ namespace Sagrisa.API.Middlewares
 
             context.Response.StatusCode = (int)statusCode;
 
-            List<string> errors = isDevelopment || statusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound
+            List<string> errors = isDevelopment || statusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound or HttpStatusCode.Conflict
                 ? [ex.Message]
                 : [$"TraceId: {context.TraceIdentifier}"];
 

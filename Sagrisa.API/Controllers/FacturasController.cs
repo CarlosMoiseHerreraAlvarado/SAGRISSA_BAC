@@ -1,10 +1,11 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Sagrisa.API.Helpers;
+using Sagrisa.Application.DTOs.Facturas;
 using Sagrisa.Application.Interfaces.Repositories;
 using Sagrisa.Domain.Entities;
 using Sagrisa.Domain.Enums;
 using System.Globalization;
-using System.Text;
 
 namespace Sagrisa.API.Controllers;
 
@@ -57,17 +58,77 @@ public sealed class FacturasController(
         if (factura is null || !await CanAccessCustomer(factura.CodCliente, cancellationToken)) return NotFound(new { success = false, message = "Factura no encontrada." });
         var cliente = await clienteRepository.ObtenerPorCodigoAsync(factura.CodCliente, cancellationToken);
         var pedido = factura.OrderId.HasValue ? await pedidoRepository.ObtenerPorIdAsync(factura.OrderId.Value, cancellationToken) : null;
+        var enriched = await facturaRepository.ObtenerDetalleEnriquecidoAsync(factura, cancellationToken);
+
         object[] items;
         if (pedido is not null && pedido.Detalles.Any())
         {
             items = pedido.Detalles.Select(x => (object)new { name = x.NomProducto, quantity = x.Cantidad, price = x.PrecioUnitario }).ToArray();
+        }
+        else if (enriched is not null && enriched.Items.Count > 0)
+        {
+            items = enriched.Items.Select(x => (object)new { name = x.NomProducto, quantity = x.Cantidad, price = x.PrecioUnitario }).ToArray();
         }
         else
         {
             var erpItems = await facturaRepository.ObtenerItemsPorFacturaAsync(factura.NumFactura, cancellationToken);
             items = erpItems.Select(x => (object)new { name = x.NomProducto, quantity = x.Cantidad, price = x.PrecioUnitario }).ToArray();
         }
-        var data = new { id = factura.Id, number = factura.NumFactura, date = factura.FechaEmision.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), total = factura.TotalFactura, balance = factura.Saldo, status = MapStatus(factura), orderNumber = pedido?.NumPedido ?? string.Empty, dueDate = factura.FechaVencimiento.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), customer = new { name = cliente?.NomCliente ?? factura.CodCliente, id = factura.CodCliente }, items, delivery = new { address = pedido?.DireccionEntrega ?? string.Empty, notes = pedido?.Observacion ?? string.Empty } };
+
+        var customerName = !string.IsNullOrWhiteSpace(cliente?.NomCliente)
+            ? cliente.NomCliente
+            : (await clienteRepository.ObtenerResumenFinancieroAsync(factura.CodCliente, cancellationToken))?.NomCliente ?? factura.CodCliente;
+
+        var orderNumber = !string.IsNullOrWhiteSpace(pedido?.NumPedido)
+            ? pedido.NumPedido
+            : enriched?.NumPedido ?? string.Empty;
+        var deliveryAddress = !string.IsNullOrWhiteSpace(pedido?.DireccionEntrega)
+            ? pedido.DireccionEntrega
+            : enriched?.DireccionEntrega ?? cliente?.Ciudad ?? string.Empty;
+        var deliveryNotes = !string.IsNullOrWhiteSpace(pedido?.Observacion)
+            ? pedido.Observacion
+            : enriched?.ObservacionPedido ?? string.Empty;
+        var dateValue = !string.IsNullOrWhiteSpace(enriched?.FechaContable)
+            ? enriched.FechaContable
+            : factura.FechaEmision.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var totalValue = enriched is not null && enriched.TotalOriginal > factura.TotalFactura
+            ? enriched.TotalOriginal
+            : factura.TotalFactura;
+        var payments = (enriched?.Pagos ?? [])
+            .Select(p => new
+            {
+                correlativo = p.Correlativo,
+                date = p.Fecha,
+                amount = p.MontoAbono,
+                previousBalance = p.SaldoAnterior,
+                newBalance = p.SaldoPosterior,
+                paymentMethod = p.TipoPago,
+                bank = p.Banco,
+                status = p.Estado
+            })
+            .ToArray();
+
+        var data = new
+        {
+            id = factura.Id,
+            number = factura.NumFactura,
+            date = dateValue,
+            total = totalValue,
+            balance = factura.Saldo,
+            status = MapStatus(factura),
+            orderNumber,
+            dueDate = factura.FechaVencimiento.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            daysOverdue = enriched?.DiasVencido ?? 0,
+            creditTerm = enriched?.TerminoCredito ?? cliente?.TPago ?? string.Empty,
+            warehouse = enriched?.Bodega ?? string.Empty,
+            lastPayment = enriched?.UltimoPago ?? 0m,
+            lastPaymentDate = enriched?.FechaUltimoPago ?? string.Empty,
+            daysToPay = enriched?.PromedioDiasPago ?? 0,
+            customer = new { name = customerName, id = factura.CodCliente },
+            items,
+            payments,
+            delivery = new { address = deliveryAddress, notes = deliveryNotes }
+        };
         return Ok(new { success = true, message = "Factura obtenida.", data });
     }
 
@@ -77,22 +138,71 @@ public sealed class FacturasController(
         Factura? factura = Guid.TryParse(id, out var guid) ? await facturaRepository.ObtenerPorIdAsync(guid, cancellationToken) : await facturaRepository.ObtenerPorNumeroAsync(id, cancellationToken);
         if (factura is null || !await CanAccessCustomer(factura.CodCliente, cancellationToken)) return NotFound(new { success = false, message = "Factura no encontrada." });
         var cliente = await clienteRepository.ObtenerPorCodigoAsync(factura.CodCliente, cancellationToken);
-        var erpItems = await facturaRepository.ObtenerItemsPorFacturaAsync(factura.NumFactura, cancellationToken);
-        var sb = new StringBuilder();
-        sb.AppendLine($"SAGRISA - FACTURA {factura.NumFactura}");
-        sb.AppendLine($"Cliente: {cliente?.NomCliente ?? factura.CodCliente} ({factura.CodCliente})");
-        sb.AppendLine($"Emision: {factura.FechaEmision:yyyy-MM-dd} | Vencimiento: {factura.FechaVencimiento:yyyy-MM-dd}");
-        sb.AppendLine($"Total: ${factura.TotalFactura:0.00} | Saldo: ${factura.Saldo:0.00}");
-        sb.AppendLine("----------------------------------------");
-        if (erpItems.Any())
+        var enriched = await facturaRepository.ObtenerDetalleEnriquecidoAsync(factura, cancellationToken);
+        var items = enriched is not null && enriched.Items.Count > 0
+            ? enriched.Items
+            : await facturaRepository.ObtenerItemsPorFacturaAsync(factura.NumFactura, cancellationToken);
+
+        var customerName = !string.IsNullOrWhiteSpace(cliente?.NomCliente)
+            ? cliente.NomCliente
+            : (await clienteRepository.ObtenerResumenFinancieroAsync(factura.CodCliente, cancellationToken))?.NomCliente ?? factura.CodCliente;
+        var sym = factura.CodCliente.StartsWith("GT", StringComparison.OrdinalIgnoreCase) ? "Q" : "$";
+        var dateValue = !string.IsNullOrWhiteSpace(enriched?.FechaContable)
+            ? enriched.FechaContable
+            : factura.FechaEmision.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var totalValue = enriched is not null && enriched.TotalOriginal > factura.TotalFactura
+            ? enriched.TotalOriginal
+            : factura.TotalFactura;
+
+        var lines = new List<string>
         {
-            sb.AppendLine("DETALLE DE PRODUCTOS:");
-            foreach (var itm in erpItems)
+            $"Documento: {factura.NumFactura}   Estado: {MapStatus(factura).ToUpperInvariant()}" + (enriched?.DiasVencido > 0 ? $" ({enriched.DiasVencido} dias vencido)" : string.Empty),
+            $"Cliente:   {customerName} ({factura.CodCliente})",
+            $"Fecha:     {dateValue}   Vencimiento: {factura.FechaVencimiento:yyyy-MM-dd}",
+            $"Pedido:    {(string.IsNullOrWhiteSpace(enriched?.NumPedido) ? "-" : enriched.NumPedido)}" + (string.IsNullOrWhiteSpace(enriched?.Bodega) ? string.Empty : $"   Bodega: {enriched.Bodega}"),
+            $"Credito:   {(string.IsNullOrWhiteSpace(enriched?.TerminoCredito) ? (cliente?.TPago ?? "-") : enriched.TerminoCredito)}" + (enriched?.PromedioDiasPago > 0 ? $"   Prom. pago: {enriched.PromedioDiasPago} dias" : string.Empty),
+            $"Direccion: {(string.IsNullOrWhiteSpace(enriched?.DireccionEntrega) ? (cliente?.Ciudad ?? "No registrada") : enriched.DireccionEntrega)}",
+            $"Total:     {sym}{totalValue:0.00}   Saldo Pendiente GP: {sym}{factura.Saldo:0.00}",
+            string.Empty,
+            "DETALLE DE PRODUCTOS:",
+            new string('-', 80)
+        };
+
+        if (items.Count > 0)
+        {
+            foreach (var itm in items)
             {
-                sb.AppendLine($"- {itm.Cantidad:0.##}x {itm.NomProducto} @ ${itm.PrecioUnitario:0.00} = ${itm.PrecioTotal:0.00}");
+                var nom = itm.NomProducto.Length > 44 ? itm.NomProducto[..41] + "..." : itm.NomProducto;
+                lines.Add($"{itm.Cantidad,6:0.##} x {nom,-44} {sym}{itm.PrecioUnitario,8:0.00} = {sym}{itm.PrecioTotal,9:0.00}");
             }
         }
-        return File(BuildPdf(sb.ToString()), "application/pdf", $"SAGRISA_factura_{factura.NumFactura}.pdf");
+        else
+        {
+            lines.Add("Sin detalle de lineas disponible para este documento.");
+        }
+
+        if (enriched is not null && enriched.Pagos.Count > 0)
+        {
+            lines.Add(string.Empty);
+            lines.Add("ABONOS Y TRANSACCIONES REGISTRADAS EN MOVIL:");
+            lines.Add(new string('-', 80));
+            foreach (var p in enriched.Pagos)
+            {
+                var bancoTxt = string.IsNullOrWhiteSpace(p.Banco) ? string.Empty : $" ({p.Banco})";
+                lines.Add($"{p.Fecha} | {p.Correlativo,-10} | {p.TipoPago}{bancoTxt} | Abono: {sym}{p.MontoAbono:0.00} | Saldo: {sym}{p.SaldoPosterior:0.00} [{p.Estado}]");
+            }
+        }
+        else if (enriched is not null && enriched.UltimoPago > 0m)
+        {
+            lines.Add(string.Empty);
+            lines.Add($"ULTIMO PAGO DEL CLIENTE EN GP: {sym}{enriched.UltimoPago:0.00} ({enriched.FechaUltimoPago})");
+        }
+
+        var pdfBytes = InstantPdfBuilder.BuildReportPdf(
+            $"SAGRISA - REPORTE DE FACTURA {factura.NumFactura}",
+            "Documento informativo generado al instante sin modificar base de datos",
+            lines);
+        return File(pdfBytes, "application/pdf", $"SAGRISA_Factura_{factura.NumFactura}.pdf");
     }
 
     private Task<HashSet<string>?> GetAllowedCustomerCodes(CancellationToken cancellationToken) =>
@@ -114,13 +224,4 @@ public sealed class FacturasController(
         codCliente = factura.CodCliente
     };
     private static string MapStatus(Factura factura) => factura.Saldo <= 0 || factura.Status == InvoiceStatus.Paid ? "paid" : factura.FechaVencimiento.Date < DateTime.UtcNow.Date ? "overdue" : "pending";
-
-    private static byte[] BuildPdf(string text)
-    {
-        var escaped = text.Replace("\\", "\\\\").Replace("(", "\\(").Replace(")", "\\)").Replace("\n", ") Tj T* (");
-        var objects = new[] { "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", $"<< /Length {escaped.Length + 45} >>\nstream\nBT /F1 11 Tf 50 740 Td 14 TL ({escaped}) Tj ET\nendstream" };
-        using var stream = new MemoryStream(); using var writer = new StreamWriter(stream, Encoding.ASCII, 1024, true); writer.Write("%PDF-1.4\n"); writer.Flush(); var offsets = new List<long> { 0 };
-        foreach (var (value, index) in objects.Select((value, index) => (value, index))) { offsets.Add(stream.Position); writer.Write($"{index + 1} 0 obj\n{value}\nendobj\n"); writer.Flush(); }
-        var xref = stream.Position; writer.Write($"xref\n0 {objects.Length + 1}\n0000000000 65535 f \n"); foreach (var offset in offsets.Skip(1)) writer.Write($"{offset:0000000000} 00000 n \n"); writer.Write($"trailer\n<< /Size {objects.Length + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"); writer.Flush(); return stream.ToArray();
-    }
 }

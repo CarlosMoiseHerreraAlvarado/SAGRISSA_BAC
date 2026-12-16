@@ -1,3 +1,4 @@
+using Sagrisa.Application.DTOs.Facturas;
 using Sagrisa.Domain.Common;
 using Sagrisa.Domain.Entities;
 
@@ -10,5 +11,9 @@ namespace Sagrisa.Application.Interfaces.Repositories
         Task<Cliente?> ObtenerPorCodigoAsync(string codigo, CancellationToken cancellationToken = default);
         Task<IReadOnlyCollection<Cliente>> ObtenerPorVendedorAsync(string codVendedor, CancellationToken cancellationToken = default);
         Task<bool> ActualizarDeudaAsync(string codCliente, decimal montoPagado, CancellationToken cancellationToken = default);
+        Task<ClienteResumenFinancieroDto?> ObtenerResumenFinancieroAsync(string codCliente, CancellationToken cancellationToken = default)
+            => Task.FromResult<ClienteResumenFinancieroDto?>(null);
+        Task<IReadOnlyDictionary<string, ClienteResumenFinancieroDto>> ObtenerResumenFinancieroPorClientesAsync(IReadOnlyCollection<string>? codClientes = null, CancellationToken cancellationToken = default)
+            => Task.FromResult<IReadOnlyDictionary<string, ClienteResumenFinancieroDto>>(new Dictionary<string, ClienteResumenFinancieroDto>(StringComparer.OrdinalIgnoreCase));
     }
 }

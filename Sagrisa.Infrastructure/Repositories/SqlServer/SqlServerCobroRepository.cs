@@ -24,6 +24,9 @@ public sealed class SqlServerCobroRepository(
     IPwaMetadataStore metadataStore) : ICobroRepository
 {
     private const string IdemCategory = "cobro";
+    public int PendingPollMaxAttempts { get; init; } = 24;
+    public int PendingPollDelayMs { get; init; } = 500;
+    public Func<CalenReciboCommand, CancellationToken, Task<(string Correlativo, IReadOnlyList<Cobro> Cobros)>>? CustomPersistOverride { get; init; }
 
     public async Task<IReadOnlyCollection<Cobro>> ObtenerTodosAsync(CancellationToken cancellationToken = default)
     {
@@ -146,6 +149,9 @@ public sealed class SqlServerCobroRepository(
             return null;
 
         var corr = await metadataStore.GetIdempotencyReferenceAsync(IdemCategory, id, cancellationToken);
+        if (string.Equals(corr, "PENDING", StringComparison.OrdinalIgnoreCase))
+            return null;
+
         if (!string.IsNullOrWhiteSpace(corr))
         {
             var byCorr = await LoadNativeCobrosAsync(conn, hasActive, hasHistory, null, null, null, corr, null, null, cancellationToken);
@@ -157,8 +163,56 @@ public sealed class SqlServerCobroRepository(
             }
         }
 
-        var all = await LoadNativeCobrosAsync(conn, hasActive, hasHistory, null, null, null, null, null, null, cancellationToken);
-        return all.FirstOrDefault(x => x.Id == id);
+        if (hasActive)
+        {
+            var activeOnly = await LoadNativeCobrosAsync(conn, hasActive: true, hasHistory: false, null, null, null, null, null, null, cancellationToken);
+            var activeMatch = activeOnly.FirstOrDefault(x => x.Id == id);
+            if (activeMatch is not null)
+                return activeMatch;
+        }
+
+        if (hasHistory)
+        {
+            var historyOnly = await LoadNativeCobrosAsync(conn, hasActive: false, hasHistory: true, null, null, null, null, null, null, cancellationToken);
+            return historyOnly.FirstOrDefault(x => x.Id == id);
+        }
+
+        return null;
+    }
+
+    public async Task<CalenReciboResult?> ObtenerReciboRegistradoAsync(Guid idempotencyId, CancellationToken cancellationToken = default)
+    {
+        if (!db.Database.IsSqlServer())
+        {
+            var existingMem = await db.Cobros.AsNoTracking().FirstOrDefaultAsync(x => x.Id == idempotencyId, cancellationToken);
+            if (existingMem is null)
+                return null;
+
+            var corrMem = ExtractCorrelativo(existingMem.Referencia) ?? existingMem.Referencia ?? string.Empty;
+            var linesMem = string.IsNullOrWhiteSpace(corrMem)
+                ? [existingMem]
+                : await db.Cobros.AsNoTracking()
+                    .Where(x => x.Referencia != null && x.Referencia.StartsWith($"{corrMem}|"))
+                    .ToListAsync(cancellationToken);
+            return new CalenReciboResult(corrMem, true, linesMem.Count > 0 ? linesMem : [existingMem]);
+        }
+
+        var corr = await metadataStore.GetIdempotencyReferenceAsync(IdemCategory, idempotencyId, cancellationToken);
+        if (string.IsNullOrWhiteSpace(corr) || string.Equals(corr, "PENDING", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var conn = await OpenConnectionAsync(cancellationToken);
+        var hasActive = await CanSelectAsync(conn, "dbo.CalenReportCobros", cancellationToken);
+        var hasHistory = await CanSelectAsync(conn, "dbo.CalenReportCobrosHistorico", cancellationToken);
+        if (!hasActive && !hasHistory)
+            return null;
+
+        var existingLines = await LoadNativeCobrosAsync(conn, hasActive, hasHistory, null, null, null, corr, null, null, cancellationToken);
+        if (existingLines.Count == 0)
+            return null;
+
+        existingLines[0].Id = idempotencyId;
+        return new CalenReciboResult(corr, true, existingLines);
     }
 
     public async Task<Cobro?> BuscarDuplicadoAsync(Guid? id, Guid facturaId, string? referencia, CancellationToken cancellationToken = default)
@@ -177,25 +231,97 @@ public sealed class SqlServerCobroRepository(
 
         if (id.HasValue)
         {
-            var found = await ObtenerPorIdAsync(id.Value, cancellationToken);
-            if (found is not null) return found;
+            var registered = await ObtenerReciboRegistradoAsync(id.Value, cancellationToken);
+            if (registered is not null && registered.Cobros.Count > 0)
+                return registered.Cobros[0];
         }
 
         if (!string.IsNullOrWhiteSpace(referencia))
         {
-            var corr = ExtractCorrelativo(referencia) ?? referencia.Trim();
-            var conn = await OpenConnectionAsync(cancellationToken);
-            var hasActive = await CanSelectAsync(conn, "dbo.CalenReportCobros", cancellationToken);
-            var hasHistory = await CanSelectAsync(conn, "dbo.CalenReportCobrosHistorico", cancellationToken);
-            if (hasActive || hasHistory)
+            var trimmedRef = referencia.Trim();
+            var corr = ExtractCorrelativo(trimmedRef);
+            if (corr is not null)
             {
-                var matches = await LoadNativeCobrosAsync(conn, hasActive, hasHistory, null, null, null, corr, null, null, cancellationToken);
-                var match = matches.FirstOrDefault(x => x.FacturaId == facturaId && string.Equals(x.Referencia, referencia.Trim(), StringComparison.OrdinalIgnoreCase));
-                if (match is not null) return match;
+                var conn = await OpenConnectionAsync(cancellationToken);
+                var hasActive = await CanSelectAsync(conn, "dbo.CalenReportCobros", cancellationToken);
+                var hasHistory = await CanSelectAsync(conn, "dbo.CalenReportCobrosHistorico", cancellationToken);
+                if (hasActive || hasHistory)
+                {
+                    var matches = await LoadNativeCobrosAsync(conn, hasActive, hasHistory, null, null, null, corr, null, null, cancellationToken);
+                    var match = matches.FirstOrDefault(x => x.FacturaId == facturaId && string.Equals(x.Referencia, trimmedRef, StringComparison.OrdinalIgnoreCase));
+                    if (match is not null) return match;
+                }
             }
         }
 
         return null;
+    }
+
+    public async Task<IReadOnlyDictionary<string, decimal>> ObtenerAbonosEnTransitoPorClienteAsync(string codCliente, CancellationToken cancellationToken = default)
+    {
+        var result = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(codCliente))
+            return result;
+
+        var trimmedClient = codCliente.Trim();
+
+        if (!db.Database.IsSqlServer())
+        {
+            var activeMem = await db.Cobros.AsNoTracking()
+                .Where(x => x.CodCliente == trimmedClient && x.Status != PaymentStatus.Rejected)
+                .ToListAsync(cancellationToken);
+            foreach (var c in activeMem)
+            {
+                if (string.IsNullOrWhiteSpace(c.NumFactura) || c.Monto <= 0m) continue;
+                var key = c.NumFactura.Trim();
+                result[key] = decimal.Round(result.GetValueOrDefault(key) + c.Monto, 2, MidpointRounding.AwayFromZero);
+            }
+            return result;
+        }
+
+        var conn = await OpenConnectionAsync(cancellationToken);
+        var hasCobros = await CanSelectAsync(conn, "dbo.CalenReportCobros", cancellationToken);
+        var hasFacturas = await CanSelectAsync(conn, "dbo.CalenReportFacturas", cancellationToken);
+        if (!hasCobros || !hasFacturas)
+            return result;
+
+        var hasHistorico = await CanSelectAsync(conn, "dbo.CalenReportCobrosHistorico", cancellationToken);
+        var excludeFinalizedInGpSql = hasHistorico
+            ? @"
+  AND NOT EXISTS (
+      SELECT 1
+      FROM dbo.CalenReportCobrosHistorico h
+      WHERE RTRIM(h.Correlativo) = RTRIM(c.Correlativo)
+  )"
+            : string.Empty;
+
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = $@"
+SELECT LTRIM(RTRIM(ISNULL(f.Factura, ''))) AS NumFactura,
+       ISNULL(SUM(ISNULL(f.MontoAbono, 0)), 0) AS TotalEnTransito
+FROM dbo.CalenReportCobros c
+INNER JOIN dbo.CalenReportFacturas f
+    ON RTRIM(f.Correlativo) = RTRIM(c.Correlativo)
+WHERE LTRIM(RTRIM(ISNULL(c.CodigoCliente, ''))) = @CodCliente
+  AND LTRIM(RTRIM(ISNULL(f.Factura, ''))) <> ''
+  AND UPPER(LTRIM(RTRIM(ISNULL(c.Estado, 'PENDIENTE')))) NOT IN ('ANULADO', 'RECHAZADO')
+  AND UPPER(LTRIM(RTRIM(ISNULL(f.Estado, 'PENDIENTE')))) NOT IN ('ANULADO', 'RECHAZADO')
+  AND UPPER(LTRIM(RTRIM(ISNULL(c.Macro, '')))) <> 'SI'{excludeFinalizedInGpSql}
+GROUP BY LTRIM(RTRIM(ISNULL(f.Factura, '')));";
+        AddParam(cmd, "@CodCliente", trimmedClient);
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var fac = reader.IsDBNull(0) ? string.Empty : reader.GetString(0).Trim();
+            var monto = reader.IsDBNull(1) ? 0m : Convert.ToDecimal(reader.GetValue(1), CultureInfo.InvariantCulture);
+            if (!string.IsNullOrWhiteSpace(fac) && monto > 0m)
+            {
+                result[fac] = decimal.Round(monto, 2, MidpointRounding.AwayFromZero);
+            }
+        }
+
+        return result;
     }
 
     public async Task<Cobro> CrearAsync(Cobro cobro, CancellationToken cancellationToken = default)
@@ -246,38 +372,96 @@ public sealed class SqlServerCobroRepository(
 
     public async Task<CalenReciboResult> RegistrarReciboAsync(CalenReciboCommand command, CancellationToken cancellationToken = default)
     {
-        if (!db.Database.IsSqlServer())
-        {
-            var existingMem = await db.Cobros.AsNoTracking().FirstOrDefaultAsync(x => x.Id == command.IdempotencyId, cancellationToken);
-            if (existingMem is not null)
-                return new CalenReciboResult(ExtractCorrelativo(existingMem.Referencia) ?? existingMem.Referencia ?? string.Empty, true, [existingMem]);
-
-            var corrMem = $"CI{DateTime.UtcNow:yyMMddHHmm}";
-            var createdMem = BuildCobrosFromCommand(command, corrMem, DateTime.UtcNow);
-            db.Cobros.AddRange(createdMem);
-            await db.SaveChangesAsync(cancellationToken);
-            return new CalenReciboResult(corrMem, false, createdMem);
-        }
-
-        // 1. Reserva atómica de idempotencia en IPwaMetadataStore (Azure Table Storage)
+        // 1. Reserva atómica de idempotencia en IPwaMetadataStore (Azure Table Storage o memoria)
         var reserved = await metadataStore.TryReserveIdempotencyAsync(IdemCategory, command.IdempotencyId, "PENDING", cancellationToken);
         if (!reserved)
         {
-            var corrExistente = await metadataStore.GetIdempotencyReferenceAsync(IdemCategory, command.IdempotencyId, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(corrExistente) && !string.Equals(corrExistente, "PENDING", StringComparison.Ordinal))
+            // Cerrar ventana de carrera "PENDING": hacer polling corto sin caer jamás a insertar duplicado en SQL.
+            var maxPollAttempts = Math.Max(1, PendingPollMaxAttempts);
+            var pollDelayMs = Math.Max(5, PendingPollDelayMs);
+
+            for (var attempt = 0; attempt < maxPollAttempts; attempt++)
             {
-                var connRead = await OpenConnectionAsync(cancellationToken);
-                var hasActRead = await CanSelectAsync(connRead, "dbo.CalenReportCobros", cancellationToken);
-                var hasHistRead = await CanSelectAsync(connRead, "dbo.CalenReportCobrosHistorico", cancellationToken);
-                var existingLines = hasActRead || hasHistRead
-                    ? await LoadNativeCobrosAsync(connRead, hasActRead, hasHistRead, null, null, null, corrExistente, null, null, cancellationToken)
-                    : [];
-                if (existingLines.Count > 0)
+                var corrExistente = await metadataStore.GetIdempotencyReferenceAsync(IdemCategory, command.IdempotencyId, cancellationToken);
+                if (!string.IsNullOrWhiteSpace(corrExistente) && !string.Equals(corrExistente, "PENDING", StringComparison.OrdinalIgnoreCase))
                 {
-                    existingLines[0].Id = command.IdempotencyId;
-                    return new CalenReciboResult(corrExistente, true, existingLines);
+                    return await BuildDuplicateResultFromCorrelativoAsync(command, corrExistente, cancellationToken);
                 }
-                return new CalenReciboResult(corrExistente, true, BuildCobrosFromCommand(command, corrExistente, DateTime.UtcNow));
+
+                if (string.IsNullOrWhiteSpace(corrExistente))
+                {
+                    // La petición previa falló antes del commit y liberó la llave; intentamos reservar de forma atómica.
+                    reserved = await metadataStore.TryReserveIdempotencyAsync(IdemCategory, command.IdempotencyId, "PENDING", cancellationToken);
+                    if (reserved)
+                        break;
+                }
+
+                if (attempt + 1 < maxPollAttempts)
+                    await Task.Delay(pollDelayMs, cancellationToken);
+            }
+
+            if (!reserved)
+            {
+                var corrFinal = await metadataStore.GetIdempotencyReferenceAsync(IdemCategory, command.IdempotencyId, cancellationToken);
+                if (!string.IsNullOrWhiteSpace(corrFinal) && !string.Equals(corrFinal, "PENDING", StringComparison.OrdinalIgnoreCase))
+                    return await BuildDuplicateResultFromCorrelativoAsync(command, corrFinal, cancellationToken);
+
+                throw new CobroEnProcesoException(
+                    "Este cobro ya se encuentra en proceso de registro. Espere unos segundos y verifique el historial antes de reintentar.");
+            }
+        }
+
+        string? committedCorrelativo = null;
+        IReadOnlyList<Cobro>? committedCobros = null;
+
+        if (CustomPersistOverride is not null)
+        {
+            try
+            {
+                var (corrCustom, createdCustom) = await CustomPersistOverride(command, cancellationToken);
+                committedCorrelativo = corrCustom;
+                committedCobros = createdCustom;
+                await PersistPostCommitMetadataBestEffortAsync(command, corrCustom, cancellationToken);
+                return new CalenReciboResult(corrCustom, false, createdCustom);
+            }
+            catch
+            {
+                if (reserved && string.IsNullOrEmpty(committedCorrelativo))
+                    await metadataStore.ReleaseIdempotencyAsync(IdemCategory, command.IdempotencyId, cancellationToken);
+                throw;
+            }
+        }
+
+        if (!db.Database.IsSqlServer())
+        {
+            try
+            {
+                var existingMem = await db.Cobros.AsNoTracking().FirstOrDefaultAsync(x => x.Id == command.IdempotencyId, cancellationToken);
+                if (existingMem is not null)
+                {
+                    var existingCorr = ExtractCorrelativo(existingMem.Referencia) ?? existingMem.Referencia ?? string.Empty;
+                    if (!string.IsNullOrWhiteSpace(existingCorr))
+                        await PersistPostCommitMetadataBestEffortAsync(command, existingCorr, cancellationToken);
+                    return new CalenReciboResult(existingCorr, true, [existingMem]);
+                }
+
+                await ValidarSaldosDisponiblesInMemoryAsync(command, cancellationToken);
+
+                var corrMem = $"CI{DateTime.UtcNow:yyMMddHHmm}";
+                var createdMem = BuildCobrosFromCommand(command, corrMem, DateTime.UtcNow);
+                db.Cobros.AddRange(createdMem);
+                await db.SaveChangesAsync(cancellationToken);
+
+                committedCorrelativo = corrMem;
+                committedCobros = createdMem;
+                await PersistPostCommitMetadataBestEffortAsync(command, corrMem, cancellationToken);
+                return new CalenReciboResult(corrMem, false, createdMem);
+            }
+            catch
+            {
+                if (reserved && string.IsNullOrEmpty(committedCorrelativo))
+                    await metadataStore.ReleaseIdempotencyAsync(IdemCategory, command.IdempotencyId, cancellationToken);
+                throw;
             }
         }
 
@@ -286,19 +470,93 @@ public sealed class SqlServerCobroRepository(
         {
             return await strategy.ExecuteAsync(async () =>
             {
+                // Si un reintento de ExecutionStrategy ocurre después de CommitAsync, no reinsertar jamás.
+                if (!string.IsNullOrEmpty(committedCorrelativo) && committedCobros is not null)
+                    return new CalenReciboResult(committedCorrelativo, false, committedCobros);
+
                 var conn = await OpenConnectionAsync(cancellationToken);
+                var hasCobros = await CanSelectAsync(conn, "dbo.CalenReportCobros", cancellationToken);
+                var hasFacturas = await CanSelectAsync(conn, "dbo.CalenReportFacturas", cancellationToken);
+                var hasHistorico = await CanSelectAsync(conn, "dbo.CalenReportCobrosHistorico", cancellationToken);
+
                 await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
                 var dbTx = transaction.GetDbTransaction();
 
+                await ValidarSaldosDisponiblesSqlServerAsync(conn, dbTx, command, hasCobros, hasFacturas, hasHistorico, cancellationToken);
                 var correlativo = await ObtenerYReservarCorrelativoCobroSqlServerAsync(conn, dbTx, cancellationToken);
                 await InsertarTablasCalenSqlServerAsync(conn, dbTx, correlativo, command, cancellationToken);
                 await transaction.CommitAsync(cancellationToken);
 
-                await metadataStore.UpdateIdempotencyReferenceAsync(IdemCategory, command.IdempotencyId, correlativo, cancellationToken);
+                var created = BuildCobrosFromCommand(command, correlativo, DateTime.UtcNow);
+                committedCorrelativo = correlativo;
+                committedCobros = created;
+
+                // Post-commit: nunca liberar la reserva de idempotencia si CommitAsync ya se ejecutó.
+                await PersistPostCommitMetadataBestEffortAsync(command, correlativo, cancellationToken);
+
+                return new CalenReciboResult(correlativo, false, created);
+            });
+        }
+        catch
+        {
+            if (reserved && string.IsNullOrEmpty(committedCorrelativo))
+                await metadataStore.ReleaseIdempotencyAsync(IdemCategory, command.IdempotencyId, cancellationToken);
+            throw;
+        }
+    }
+
+    private async Task<CalenReciboResult> BuildDuplicateResultFromCorrelativoAsync(
+        CalenReciboCommand command,
+        string corrExistente,
+        CancellationToken cancellationToken)
+    {
+        if (CustomPersistOverride is not null)
+        {
+            return new CalenReciboResult(corrExistente, true, BuildCobrosFromCommand(command, corrExistente, DateTime.UtcNow));
+        }
+
+        if (!db.Database.IsSqlServer())
+        {
+            var memLines = await db.Cobros.AsNoTracking()
+                .Where(x => x.Referencia != null && x.Referencia.StartsWith($"{corrExistente}|"))
+                .ToListAsync(cancellationToken);
+            if (memLines.Count > 0)
+            {
+                memLines[0].Id = command.IdempotencyId;
+                return new CalenReciboResult(corrExistente, true, memLines);
+            }
+            return new CalenReciboResult(corrExistente, true, BuildCobrosFromCommand(command, corrExistente, DateTime.UtcNow));
+        }
+
+        var connRead = await OpenConnectionAsync(cancellationToken);
+        var hasActRead = await CanSelectAsync(connRead, "dbo.CalenReportCobros", cancellationToken);
+        var hasHistRead = await CanSelectAsync(connRead, "dbo.CalenReportCobrosHistorico", cancellationToken);
+        var existingLines = hasActRead || hasHistRead
+            ? await LoadNativeCobrosAsync(connRead, hasActRead, hasHistRead, null, null, null, corrExistente, null, null, cancellationToken)
+            : [];
+        if (existingLines.Count > 0)
+        {
+            existingLines[0].Id = command.IdempotencyId;
+            return new CalenReciboResult(corrExistente, true, existingLines);
+        }
+
+        return new CalenReciboResult(corrExistente, true, BuildCobrosFromCommand(command, corrExistente, DateTime.UtcNow));
+    }
+
+    private async Task PersistPostCommitMetadataBestEffortAsync(
+        CalenReciboCommand command,
+        string correlativo,
+        CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                await metadataStore.UpdateIdempotencyReferenceAsync(IdemCategory, command.IdempotencyId, correlativo, BindingToken(cancellationToken));
                 foreach (var linea in command.Lineas)
                 {
                     if (linea.CobroItem.CobroId != command.IdempotencyId)
-                        await metadataStore.UpdateIdempotencyReferenceAsync(IdemCategory, linea.CobroItem.CobroId, correlativo, cancellationToken);
+                        await metadataStore.UpdateIdempotencyReferenceAsync(IdemCategory, linea.CobroItem.CobroId, correlativo, BindingToken(cancellationToken));
                 }
 
                 var primaryLineRef = FirstNonEmptyRef(command.Lineas);
@@ -309,17 +567,108 @@ public sealed class SqlServerCobroRepository(
                         command.FirmaDataUrlPrincipal,
                         primaryLineRef,
                         DateTime.UtcNow),
-                    cancellationToken);
-
-                var created = BuildCobrosFromCommand(command, correlativo, DateTime.UtcNow);
-                return new CalenReciboResult(correlativo, false, created);
-            });
+                    BindingToken(cancellationToken));
+                return;
+            }
+            catch
+            {
+                if (attempt == 0)
+                {
+                    try { await Task.Delay(150, CancellationToken.None); } catch { /* ignore */ }
+                }
+            }
         }
-        catch
+    }
+
+    private static CancellationToken BindingToken(CancellationToken ct) =>
+        ct.IsCancellationRequested ? CancellationToken.None : ct;
+
+    private async Task ValidarSaldosDisponiblesInMemoryAsync(CalenReciboCommand command, CancellationToken cancellationToken)
+    {
+        var invoiceGroups = command.Lineas
+            .Where(l => !string.IsNullOrWhiteSpace(l.NumFactura) && l.TechoSaldoBruto.HasValue)
+            .GroupBy(l => l.NumFactura.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (invoiceGroups.Count == 0)
+            return;
+
+        var enTransitoMap = await ObtenerAbonosEnTransitoPorClienteAsync(command.CodCliente, cancellationToken);
+        foreach (var grp in invoiceGroups)
         {
-            if (reserved)
-                await metadataStore.ReleaseIdempotencyAsync(IdemCategory, command.IdempotencyId, cancellationToken);
-            throw;
+            var techo = grp.First().TechoSaldoBruto!.Value;
+            var abonoSolicitado = decimal.Round(grp.Sum(x => x.MontoAbono), 2, MidpointRounding.AwayFromZero);
+            var enTransito = enTransitoMap.TryGetValue(grp.Key, out var pend) ? pend : 0m;
+            var disponible = decimal.Round(Math.Max(0m, techo - enTransito), 2, MidpointRounding.AwayFromZero);
+            if (abonoSolicitado > disponible + 0.01m)
+            {
+                throw new CobroSaldoInsuficienteException(
+                    $"El abono de la factura '{grp.Key}' (${abonoSolicitado:0.00}) supera su saldo disponible (${disponible:0.00}; existen ${enTransito:0.00} en cobros pendientes de aplicar).");
+            }
+        }
+    }
+
+    private static async Task ValidarSaldosDisponiblesSqlServerAsync(
+        System.Data.Common.DbConnection conn,
+        System.Data.Common.DbTransaction dbTx,
+        CalenReciboCommand command,
+        bool hasCobros,
+        bool hasFacturas,
+        bool hasHistorico,
+        CancellationToken cancellationToken)
+    {
+        if (!hasCobros || !hasFacturas)
+            return;
+
+        var invoiceGroups = command.Lineas
+            .Where(l => !string.IsNullOrWhiteSpace(l.NumFactura) && l.TechoSaldoBruto.HasValue)
+            .GroupBy(l => l.NumFactura.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (invoiceGroups.Count == 0)
+            return;
+
+        var excludeFinalizedInGpSql = hasHistorico
+            ? @"
+  AND NOT EXISTS (
+      SELECT 1
+      FROM dbo.CalenReportCobrosHistorico h
+      WHERE RTRIM(h.Correlativo) = RTRIM(c.Correlativo)
+  )"
+            : string.Empty;
+
+        foreach (var grp in invoiceGroups)
+        {
+            var numFactura = grp.Key;
+            var techoBruto = grp.First().TechoSaldoBruto!.Value;
+            var abonoSolicitado = decimal.Round(grp.Sum(x => x.MontoAbono), 2, MidpointRounding.AwayFromZero);
+
+            await using var cmd = conn.CreateCommand();
+            cmd.Transaction = dbTx;
+            cmd.CommandText = $@"
+SELECT ISNULL(SUM(ISNULL(f.MontoAbono, 0)), 0)
+FROM dbo.CalenReportCobros c WITH (UPDLOCK, HOLDLOCK)
+INNER JOIN dbo.CalenReportFacturas f WITH (UPDLOCK, HOLDLOCK)
+    ON RTRIM(f.Correlativo) = RTRIM(c.Correlativo)
+WHERE LTRIM(RTRIM(ISNULL(c.CodigoCliente, ''))) = @CodCliente
+  AND LTRIM(RTRIM(ISNULL(f.Factura, ''))) = @Factura
+  AND UPPER(LTRIM(RTRIM(ISNULL(c.Estado, 'PENDIENTE')))) NOT IN ('ANULADO', 'RECHAZADO')
+  AND UPPER(LTRIM(RTRIM(ISNULL(f.Estado, 'PENDIENTE')))) NOT IN ('ANULADO', 'RECHAZADO')
+  AND UPPER(LTRIM(RTRIM(ISNULL(c.Macro, '')))) <> 'SI'{excludeFinalizedInGpSql};";
+            AddParam(cmd, "@CodCliente", command.CodCliente.Trim());
+            AddParam(cmd, "@Factura", numFactura);
+
+            var scalar = await cmd.ExecuteScalarAsync(cancellationToken);
+            var enTransito = scalar is null || scalar == DBNull.Value
+                ? 0m
+                : decimal.Round(Convert.ToDecimal(scalar, CultureInfo.InvariantCulture), 2, MidpointRounding.AwayFromZero);
+            var disponible = decimal.Round(Math.Max(0m, techoBruto - enTransito), 2, MidpointRounding.AwayFromZero);
+
+            if (abonoSolicitado > disponible + 0.01m)
+            {
+                throw new CobroSaldoInsuficienteException(
+                    $"El abono de la factura '{numFactura}' (${abonoSolicitado:0.00}) supera su saldo disponible (${disponible:0.00}; existen ${enTransito:0.00} en cobros pendientes de aplicar).");
+            }
         }
     }
 
@@ -800,30 +1149,6 @@ BEGIN
     END
 
     SELECT @assigned1;
-END
-ELSE IF OBJECT_ID('dbo.CorrelativosApp', 'U') IS NOT NULL
-   AND HAS_PERMS_BY_NAME('dbo.CorrelativosApp', 'OBJECT', 'SELECT') = 1
-BEGIN
-    SELECT @raw = Correlativo
-    FROM dbo.CorrelativosApp WITH (UPDLOCK, HOLDLOCK)
-    WHERE App = 'Planeador';
-    SET @num = TRY_CONVERT(int, REPLACE(UPPER(ISNULL(@raw, '')), 'CI', ''));
-
-    IF @num IS NULL OR @num <= @maxExistente
-        SET @num = (CASE WHEN @maxExistente > 0 THEN @maxExistente ELSE 3857 END) + 1;
-
-    DECLARE @assigned2 varchar(50) = 'CI' + RIGHT('000000' + CONVERT(varchar(20), @num), 6);
-    DECLARE @next2 varchar(50) = 'CI' + RIGHT('000000' + CONVERT(varchar(20), @num + 1), 6);
-
-    IF HAS_PERMS_BY_NAME('dbo.CorrelativosApp', 'OBJECT', 'UPDATE') = 1
-    BEGIN
-        IF EXISTS (SELECT 1 FROM dbo.CorrelativosApp WHERE App = 'Planeador')
-            UPDATE dbo.CorrelativosApp SET Correlativo = @next2 WHERE App = 'Planeador';
-        ELSE IF HAS_PERMS_BY_NAME('dbo.CorrelativosApp', 'OBJECT', 'INSERT') = 1
-            INSERT INTO dbo.CorrelativosApp (Correlativo, App) VALUES (@next2, 'Planeador');
-    END
-
-    SELECT @assigned2;
 END
 ELSE IF @maxExistente > 0
 BEGIN

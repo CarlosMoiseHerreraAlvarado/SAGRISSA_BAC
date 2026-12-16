@@ -80,6 +80,22 @@ public sealed class CobrosController(
     [HttpGet("{id:guid}")]
     public async Task<IActionResult> ObtenerPorId(Guid id, CancellationToken cancellationToken)
     {
+        var recibo = await cobroRepository.ObtenerReciboRegistradoAsync(id, cancellationToken);
+        if (recibo is not null && recibo.Cobros.Count > 0)
+        {
+            var principal = recibo.Cobros[0];
+            if (!await CanAccessCustomer(principal.CodCliente, cancellationToken))
+                return NotFound(new { success = false, message = "Cobro no encontrado." });
+
+            var totalRecibo = recibo.Cobros.Sum(c => c.Monto);
+            return Ok(new
+            {
+                success = true,
+                message = "Cobro obtenido.",
+                data = MapReciboResponse(principal, recibo.Correlativo, MontoEnLetrasHelper.Convertir(totalRecibo), recibo.Cobros)
+            });
+        }
+
         var cobro = await cobroRepository.ObtenerPorIdAsync(id, cancellationToken);
         if (cobro is null || !await CanAccessCustomer(cobro.CodCliente, cancellationToken))
             return NotFound(new { success = false, message = "Cobro no encontrado." });
@@ -90,16 +106,30 @@ public sealed class CobrosController(
     public async Task<IActionResult> ObtenerFacturasPendientes([FromQuery] string customerId, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(customerId) || !await CanAccessCustomer(customerId, cancellationToken)) return Forbid();
-        var result = await facturaRepository.ObtenerPaginadoAsync(1, 200, customerId.Trim(), cancellationToken);
+        var trimmedCustomer = customerId.Trim();
+        var result = await facturaRepository.ObtenerPaginadoAsync(1, 200, trimmedCustomer, cancellationToken);
+        var abonosEnTransito = await cobroRepository.ObtenerAbonosEnTransitoPorClienteAsync(trimmedCustomer, cancellationToken);
+
         var data = result.Items
             .Where(x => x.Saldo > 0 && x.Status is not InvoiceStatus.Paid and not InvoiceStatus.Cancelled)
+            .Select(x =>
+            {
+                var enTransito = abonosEnTransito is not null &&
+                                 !string.IsNullOrWhiteSpace(x.NumFactura) &&
+                                 abonosEnTransito.TryGetValue(x.NumFactura.Trim(), out var pend)
+                    ? pend
+                    : 0m;
+                var saldoDisponible = decimal.Round(Math.Max(0m, x.Saldo - enTransito), 2, MidpointRounding.AwayFromZero);
+                return (Factura: x, SaldoDisponible: saldoDisponible);
+            })
+            .Where(x => x.SaldoDisponible > 0m)
             .Select(x => new
             {
-                id = x.Id,
-                number = x.NumFactura,
-                total = x.TotalFactura,
-                balance = x.Saldo,
-                date = x.FechaEmision.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                id = x.Factura.Id,
+                number = x.Factura.NumFactura,
+                total = x.Factura.TotalFactura,
+                balance = x.SaldoDisponible,
+                date = x.Factura.FechaEmision.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
             })
             .ToList();
         return Ok(new { success = true, message = "Facturas pendientes obtenidas.", data });
@@ -136,12 +166,15 @@ public sealed class CobrosController(
                 return BadRequest(new { success = false, message = imgError });
         }
 
-        // 4. Resolver facturas abonadas (soporta 1 factura clásica o N facturas en recibo)
-        var invoiceEntries = new List<(Factura Factura, decimal MontoAbono)>();
+        // 4. Resolver facturas abonadas (soporta 1 factura clásica o N facturas en recibo) y rechazar facturas duplicadas en el mismo request
+        var rawInvoiceEntries = new List<(Factura Factura, decimal MontoAbono)>();
         var requestedCustomer = FirstNonEmpty(request.CodCliente, request.CustomerId);
 
         if (request.Facturas is { Count: > 0 })
         {
+            var seenInvoiceNumbers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenInvoiceIds = new HashSet<Guid>();
+
             foreach (var item in request.Facturas)
             {
                 var fac = await ResolveFacturaItem(item, cancellationToken);
@@ -149,9 +182,17 @@ public sealed class CobrosController(
                     return BadRequest(new { success = false, message = $"La factura '{item.NumFactura ?? item.FacturaId?.ToString()}' no existe." });
                 if (!await CanAccessCustomer(fac.CodCliente, cancellationToken))
                     return Forbid();
-                if (item.MontoAbono <= 0 || item.MontoAbono > fac.Saldo)
+
+                var hasDuplicateNumber = !string.IsNullOrWhiteSpace(fac.NumFactura) && !seenInvoiceNumbers.Add(fac.NumFactura.Trim());
+                var hasDuplicateId = fac.Id != Guid.Empty && !seenInvoiceIds.Add(fac.Id);
+                if (hasDuplicateNumber || hasDuplicateId)
+                    return BadRequest(new { success = false, message = $"La factura '{fac.NumFactura}' está duplicada en la misma solicitud de cobro. Agrupe el abono en una sola línea por factura." });
+
+                var roundedAbono = decimal.Round(item.MontoAbono, 2, MidpointRounding.AwayFromZero);
+                if (roundedAbono <= 0m)
                     return BadRequest(new { success = false, message = $"El abono de la factura '{fac.NumFactura}' debe ser mayor que cero y no superar su saldo (${fac.Saldo:0.00})." });
-                invoiceEntries.Add((fac, decimal.Round(item.MontoAbono, 2, MidpointRounding.AwayFromZero)));
+
+                rawInvoiceEntries.Add((fac, roundedAbono));
             }
         }
         else
@@ -162,13 +203,13 @@ public sealed class CobrosController(
             if (!await CanAccessCustomer(factura.CodCliente, cancellationToken))
                 return Forbid();
             var singleAmount = decimal.Round(request.Monto ?? request.Amount ?? 0m, 2, MidpointRounding.AwayFromZero);
-            if (singleAmount <= 0 || singleAmount > factura.Saldo)
+            if (singleAmount <= 0m)
                 return BadRequest(new { success = false, message = "El monto debe ser mayor que cero y no superar el saldo de la factura." });
-            invoiceEntries.Add((factura, singleAmount));
+            rawInvoiceEntries.Add((factura, singleAmount));
         }
 
-        var targetCustomerCode = invoiceEntries[0].Factura.CodCliente;
-        if (invoiceEntries.Any(x => !string.Equals(x.Factura.CodCliente, targetCustomerCode, StringComparison.OrdinalIgnoreCase)))
+        var targetCustomerCode = rawInvoiceEntries[0].Factura.CodCliente;
+        if (rawInvoiceEntries.Any(x => !string.Equals(x.Factura.CodCliente, targetCustomerCode, StringComparison.OrdinalIgnoreCase)))
             return BadRequest(new { success = false, message = "Todas las facturas de un recibo deben pertenecer al mismo cliente." });
 
         if (!await CanAccessCustomer(targetCustomerCode, cancellationToken))
@@ -177,11 +218,30 @@ public sealed class CobrosController(
         if (requestedCustomer is not null && !targetCustomerCode.Equals(requestedCustomer, StringComparison.OrdinalIgnoreCase))
             return BadRequest(new { success = false, message = "La factura no pertenece al cliente indicado." });
 
-        // 5. Verificar idempotencia rápida por Id o (FacturaId, Referencia) antes de abrir escritura
-        var singleRef = FirstNonEmpty(request.Referencia, request.Reference);
-        if (invoiceEntries.Count == 1 && (request.Id.HasValue || singleRef is not null))
+        // 5. Verificar idempotencia rápida ANTES de validar saldos descontados (para que un reintento del mismo Id siempre devuelva 200 OK)
+        if (request.Id.HasValue)
         {
-            var duplicate = await cobroRepository.BuscarDuplicadoAsync(request.Id, invoiceEntries[0].Factura.Id, singleRef, cancellationToken);
+            var existingRecibo = await cobroRepository.ObtenerReciboRegistradoAsync(request.Id.Value, cancellationToken);
+            if (existingRecibo is not null && existingRecibo.Cobros.Count > 0)
+            {
+                var firstLine = existingRecibo.Cobros[0];
+                if (!string.Equals(firstLine.CodCliente, targetCustomerCode, StringComparison.OrdinalIgnoreCase))
+                    return Conflict(new { success = false, message = "El identificador de cobro ya fue utilizado por otro registro." });
+
+                var totalRecibo = existingRecibo.Cobros.Sum(c => c.Monto);
+                return Ok(new
+                {
+                    success = true,
+                    message = "Cobro ya registrado.",
+                    data = MapReciboResponse(firstLine, existingRecibo.Correlativo, MontoEnLetrasHelper.Convertir(totalRecibo), existingRecibo.Cobros)
+                });
+            }
+        }
+
+        var singleRef = FirstNonEmpty(request.Referencia, request.Reference);
+        if (rawInvoiceEntries.Count == 1 && (request.Id.HasValue || singleRef is not null))
+        {
+            var duplicate = await cobroRepository.BuscarDuplicadoAsync(request.Id, rawInvoiceEntries[0].Factura.Id, singleRef, cancellationToken);
             if (duplicate is not null)
             {
                 if (!string.Equals(duplicate.CodCliente, targetCustomerCode, StringComparison.OrdinalIgnoreCase))
@@ -196,22 +256,29 @@ public sealed class CobrosController(
                 });
             }
         }
-        else if (request.Id.HasValue)
-        {
-            var duplicateById = await cobroRepository.ObtenerPorIdAsync(request.Id.Value, cancellationToken);
-            if (duplicateById is not null)
-            {
-                if (!string.Equals(duplicateById.CodCliente, targetCustomerCode, StringComparison.OrdinalIgnoreCase))
-                    return Conflict(new { success = false, message = "El identificador de cobro ya fue utilizado por otro registro." });
 
-                var dupCorr = ExtractCorrelativo(duplicateById.Referencia) ?? duplicateById.Referencia ?? string.Empty;
-                return Ok(new
-                {
-                    success = true,
-                    message = "Cobro ya registrado.",
-                    data = MapCobroWithCorrelativo(duplicateById, dupCorr, MontoEnLetrasHelper.Convertir(duplicateById.Monto))
-                });
+        // 5b. Validar saldos disponibles descontando abonos ya registrados en CalenReportFacturas pendientes de aplicar en GP
+        var abonosEnTransito = await cobroRepository.ObtenerAbonosEnTransitoPorClienteAsync(targetCustomerCode, cancellationToken);
+        var invoiceEntries = new List<(Factura Factura, decimal SaldoDisponible, decimal SaldoBrutoGp, decimal MontoAbono)>(rawInvoiceEntries.Count);
+
+        foreach (var (fac, abono) in rawInvoiceEntries)
+        {
+            var enTransito = abonosEnTransito is not null &&
+                             !string.IsNullOrWhiteSpace(fac.NumFactura) &&
+                             abonosEnTransito.TryGetValue(fac.NumFactura.Trim(), out var pend)
+                ? pend
+                : 0m;
+            var saldoDisponible = decimal.Round(Math.Max(0m, fac.Saldo - enTransito), 2, MidpointRounding.AwayFromZero);
+
+            if (abono > saldoDisponible)
+            {
+                var detailMsg = enTransito > 0m
+                    ? $"El abono de la factura '{fac.NumFactura}' (${abono:0.00}) supera su saldo disponible (${saldoDisponible:0.00}; saldo en sistema ${fac.Saldo:0.00} menos ${enTransito:0.00} en cobros pendientes de aplicar)."
+                    : $"El abono de la factura '{fac.NumFactura}' debe ser mayor que cero y no superar su saldo (${fac.Saldo:0.00}).";
+                return BadRequest(new { success = false, message = detailMsg });
             }
+
+            invoiceEntries.Add((fac, saldoDisponible, fac.Saldo, abono));
         }
 
         // 6. Construir líneas de medios de pago e identificadores SAGRISA (ej. Efectivo-1, Cheque-1, Remesa-1)
@@ -309,7 +376,20 @@ public sealed class CobrosController(
             Lineas: lineas,
             Evidencias: evidencias);
 
-        var recResult = await cobroRepository.RegistrarReciboAsync(command, cancellationToken);
+        CalenReciboResult recResult;
+        try
+        {
+            recResult = await cobroRepository.RegistrarReciboAsync(command, cancellationToken);
+        }
+        catch (CobroEnProcesoException ex)
+        {
+            return Conflict(new { success = false, message = ex.Message });
+        }
+        catch (CobroSaldoInsuficienteException ex)
+        {
+            return BadRequest(new { success = false, message = ex.Message });
+        }
+
         var principal = recResult.Cobros[0];
 
         if (recResult.IsDuplicate)
@@ -562,7 +642,7 @@ public sealed class CobrosController(
 
     private static List<CalenFacturaLineaCommand> BuildAllocatedInvoiceLines(
         Guid idempotencyId,
-        IReadOnlyList<(Factura Factura, decimal MontoAbono)> invoiceEntries,
+        IReadOnlyList<(Factura Factura, decimal SaldoDisponible, decimal SaldoBrutoGp, decimal MontoAbono)> invoiceEntries,
         IReadOnlyList<(PaymentMethod Method, string TipoNombre, string? Banco, string? Referencia, decimal Monto, string Identificador)> paymentInputs)
     {
         var lineas = new List<CalenFacturaLineaCommand>(Math.Max(invoiceEntries.Count, paymentInputs.Count));
@@ -570,11 +650,12 @@ public sealed class CobrosController(
         var payIndex = 0;
         var invRemaining = invoiceEntries[0].MontoAbono;
         var payRemaining = paymentInputs[0].Monto;
-        var currentInvSaldo = decimal.Round(invoiceEntries[0].Factura.Saldo, 2, MidpointRounding.AwayFromZero);
+        var currentInvSaldo = decimal.Round(invoiceEntries[0].SaldoDisponible, 2, MidpointRounding.AwayFromZero);
 
         while (invIndex < invoiceEntries.Count && payIndex < paymentInputs.Count)
         {
-            var fac = invoiceEntries[invIndex].Factura;
+            var entry = invoiceEntries[invIndex];
+            var fac = entry.Factura;
             var pay = paymentInputs[payIndex];
             var slice = decimal.Round(Math.Min(invRemaining, payRemaining), 2, MidpointRounding.AwayFromZero);
             if (slice <= 0m)
@@ -585,7 +666,7 @@ public sealed class CobrosController(
                     if (invIndex < invoiceEntries.Count)
                     {
                         invRemaining = invoiceEntries[invIndex].MontoAbono;
-                        currentInvSaldo = decimal.Round(invoiceEntries[invIndex].Factura.Saldo, 2, MidpointRounding.AwayFromZero);
+                        currentInvSaldo = decimal.Round(invoiceEntries[invIndex].SaldoDisponible, 2, MidpointRounding.AwayFromZero);
                     }
                 }
                 if (payRemaining <= 0m)
@@ -609,7 +690,8 @@ public sealed class CobrosController(
                 saldoFinal,
                 pay.TipoNombre,
                 pay.Banco,
-                pay.Identificador));
+                pay.Identificador,
+                entry.SaldoBrutoGp));
 
             currentInvSaldo = saldoFinal;
             invRemaining = decimal.Round(invRemaining - slice, 2, MidpointRounding.AwayFromZero);
@@ -621,7 +703,7 @@ public sealed class CobrosController(
                 if (invIndex < invoiceEntries.Count)
                 {
                     invRemaining = invoiceEntries[invIndex].MontoAbono;
-                    currentInvSaldo = decimal.Round(invoiceEntries[invIndex].Factura.Saldo, 2, MidpointRounding.AwayFromZero);
+                    currentInvSaldo = decimal.Round(invoiceEntries[invIndex].SaldoDisponible, 2, MidpointRounding.AwayFromZero);
                 }
             }
 
