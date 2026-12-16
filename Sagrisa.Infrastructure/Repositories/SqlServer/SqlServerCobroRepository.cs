@@ -31,10 +31,12 @@ public sealed class SqlServerCobroRepository(
             return await db.Cobros.AsNoTracking().OrderByDescending(x => x.CreatedAt).ToListAsync(cancellationToken);
 
         var conn = await OpenConnectionAsync(cancellationToken);
-        if (!await ObjectExistsAsync(conn, "dbo.CalenReportCobros", cancellationToken))
+        var hasActive = await CanSelectAsync(conn, "dbo.CalenReportCobros", cancellationToken);
+        var hasHistory = await CanSelectAsync(conn, "dbo.CalenReportCobrosHistorico", cancellationToken);
+        if (!hasActive && !hasHistory)
             return [];
 
-        return await LoadNativeCobrosAsync(conn, null, null, null, null, cancellationToken);
+        return await LoadNativeCobrosAsync(conn, hasActive, hasHistory, null, null, null, null, null, null, cancellationToken);
     }
 
     public async Task<PagedResult<Cobro>> ObtenerPaginadoAsync(int pageNumber, int pageSize, string? codCliente, string? codVendedor, CancellationToken cancellationToken = default)
@@ -53,16 +55,29 @@ public sealed class SqlServerCobroRepository(
         }
 
         var conn = await OpenConnectionAsync(cancellationToken);
-        if (!await ObjectExistsAsync(conn, "dbo.CalenReportCobros", cancellationToken))
+        var hasActive = await CanSelectAsync(conn, "dbo.CalenReportCobros", cancellationToken);
+        var hasHistory = await CanSelectAsync(conn, "dbo.CalenReportCobrosHistorico", cancellationToken);
+        if (!hasActive && !hasHistory)
             return new PagedResult<Cobro> { Items = [], PageNumber = page, PageSize = size, TotalCount = 0 };
 
-        var all = await LoadNativeCobrosAsync(conn, codCliente, codVendedor, null, null, cancellationToken);
+        var (items, totalCount) = await LoadNativeCobrosPagedAsync(
+            conn,
+            hasActive,
+            hasHistory,
+            codCliente,
+            codClientesCsv: null,
+            codVendedor,
+            correlativo: null,
+            offset: (page - 1) * size,
+            take: size,
+            cancellationToken);
+
         return new PagedResult<Cobro>
         {
-            Items = all.Skip((page - 1) * size).Take(size).ToList(),
+            Items = items,
             PageNumber = page,
             PageSize = size,
-            TotalCount = all.Count
+            TotalCount = totalCount
         };
     }
 
@@ -92,19 +107,30 @@ public sealed class SqlServerCobroRepository(
         }
 
         var conn = await OpenConnectionAsync(cancellationToken);
-        if (!await ObjectExistsAsync(conn, "dbo.CalenReportCobros", cancellationToken))
+        var hasActive = await CanSelectAsync(conn, "dbo.CalenReportCobros", cancellationToken);
+        var hasHistory = await CanSelectAsync(conn, "dbo.CalenReportCobrosHistorico", cancellationToken);
+        if (!hasActive && !hasHistory)
             return new PagedResult<Cobro> { Items = [], PageNumber = page, PageSize = size, TotalCount = 0 };
 
-        var all = (await LoadNativeCobrosAsync(conn, null, codVendedor, null, null, cancellationToken))
-            .Where(x => normalized.Contains(x.CodCliente))
-            .ToList();
+        var csv = string.Join(",", normalized);
+        var (items, totalCount) = await LoadNativeCobrosPagedAsync(
+            conn,
+            hasActive,
+            hasHistory,
+            codCliente: null,
+            codClientesCsv: csv,
+            codVendedor,
+            correlativo: null,
+            offset: (page - 1) * size,
+            take: size,
+            cancellationToken);
 
         return new PagedResult<Cobro>
         {
-            Items = all.Skip((page - 1) * size).Take(size).ToList(),
+            Items = items,
             PageNumber = page,
             PageSize = size,
-            TotalCount = all.Count
+            TotalCount = totalCount
         };
     }
 
@@ -114,13 +140,15 @@ public sealed class SqlServerCobroRepository(
             return await db.Cobros.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
 
         var conn = await OpenConnectionAsync(cancellationToken);
-        if (!await ObjectExistsAsync(conn, "dbo.CalenReportCobros", cancellationToken))
+        var hasActive = await CanSelectAsync(conn, "dbo.CalenReportCobros", cancellationToken);
+        var hasHistory = await CanSelectAsync(conn, "dbo.CalenReportCobrosHistorico", cancellationToken);
+        if (!hasActive && !hasHistory)
             return null;
 
         var corr = await metadataStore.GetIdempotencyReferenceAsync(IdemCategory, id, cancellationToken);
         if (!string.IsNullOrWhiteSpace(corr))
         {
-            var byCorr = await LoadNativeCobrosAsync(conn, null, null, corr, null, cancellationToken);
+            var byCorr = await LoadNativeCobrosAsync(conn, hasActive, hasHistory, null, null, null, corr, null, null, cancellationToken);
             var first = byCorr.FirstOrDefault();
             if (first is not null)
             {
@@ -129,7 +157,7 @@ public sealed class SqlServerCobroRepository(
             }
         }
 
-        var all = await LoadNativeCobrosAsync(conn, null, null, null, null, cancellationToken);
+        var all = await LoadNativeCobrosAsync(conn, hasActive, hasHistory, null, null, null, null, null, null, cancellationToken);
         return all.FirstOrDefault(x => x.Id == id);
     }
 
@@ -157,9 +185,11 @@ public sealed class SqlServerCobroRepository(
         {
             var corr = ExtractCorrelativo(referencia) ?? referencia.Trim();
             var conn = await OpenConnectionAsync(cancellationToken);
-            if (await ObjectExistsAsync(conn, "dbo.CalenReportCobros", cancellationToken))
+            var hasActive = await CanSelectAsync(conn, "dbo.CalenReportCobros", cancellationToken);
+            var hasHistory = await CanSelectAsync(conn, "dbo.CalenReportCobrosHistorico", cancellationToken);
+            if (hasActive || hasHistory)
             {
-                var matches = await LoadNativeCobrosAsync(conn, null, null, corr, null, cancellationToken);
+                var matches = await LoadNativeCobrosAsync(conn, hasActive, hasHistory, null, null, null, corr, null, null, cancellationToken);
                 var match = matches.FirstOrDefault(x => x.FacturaId == facturaId && string.Equals(x.Referencia, referencia.Trim(), StringComparison.OrdinalIgnoreCase));
                 if (match is not null) return match;
             }
@@ -237,8 +267,10 @@ public sealed class SqlServerCobroRepository(
             if (!string.IsNullOrWhiteSpace(corrExistente) && !string.Equals(corrExistente, "PENDING", StringComparison.Ordinal))
             {
                 var connRead = await OpenConnectionAsync(cancellationToken);
-                var existingLines = await ObjectExistsAsync(connRead, "dbo.CalenReportCobros", cancellationToken)
-                    ? await LoadNativeCobrosAsync(connRead, null, null, corrExistente, null, cancellationToken)
+                var hasActRead = await CanSelectAsync(connRead, "dbo.CalenReportCobros", cancellationToken);
+                var hasHistRead = await CanSelectAsync(connRead, "dbo.CalenReportCobrosHistorico", cancellationToken);
+                var existingLines = hasActRead || hasHistRead
+                    ? await LoadNativeCobrosAsync(connRead, hasActRead, hasHistRead, null, null, null, corrExistente, null, null, cancellationToken)
                     : [];
                 if (existingLines.Count > 0)
                 {
@@ -330,9 +362,14 @@ public sealed class SqlServerCobroRepository(
         var corr = await metadataStore.GetIdempotencyReferenceAsync(IdemCategory, id, cancellationToken);
         if (string.IsNullOrWhiteSpace(corr))
         {
-            var match = (await LoadNativeCobrosAsync(conn, null, null, null, null, cancellationToken))
-                .FirstOrDefault(x => x.Id == id);
-            corr = ExtractCorrelativo(match?.Referencia) ?? match?.Referencia;
+            var hasAct = await CanSelectAsync(conn, "dbo.CalenReportCobros", cancellationToken);
+            var hasHist = await CanSelectAsync(conn, "dbo.CalenReportCobrosHistorico", cancellationToken);
+            if (hasAct || hasHist)
+            {
+                var match = (await LoadNativeCobrosAsync(conn, hasAct, hasHist, null, null, null, null, null, null, cancellationToken))
+                    .FirstOrDefault(x => x.Id == id);
+                corr = ExtractCorrelativo(match?.Referencia) ?? match?.Referencia;
+            }
         }
 
         if (string.IsNullOrWhiteSpace(corr)) return false;
@@ -393,22 +430,67 @@ SELECT @cobroRows;";
 
     private async Task<List<Cobro>> LoadNativeCobrosAsync(
         System.Data.Common.DbConnection conn,
+        bool hasActive,
+        bool hasHistory,
         string? codCliente,
+        string? codClientesCsv,
         string? codVendedor,
         string? correlativo,
-        int? top,
+        int? offset,
+        int? take,
         CancellationToken cancellationToken)
     {
-        var hasFacturas = await CanSelectAsync(conn, "dbo.CalenReportFacturas", cancellationToken);
+        var (items, _) = await LoadNativeCobrosInternalAsync(
+            conn, hasActive, hasHistory, codCliente, codClientesCsv, codVendedor, correlativo, offset, take, includeTotal: false, cancellationToken);
+        return items;
+    }
+
+    private Task<(List<Cobro> Items, int TotalCount)> LoadNativeCobrosPagedAsync(
+        System.Data.Common.DbConnection conn,
+        bool hasActive,
+        bool hasHistory,
+        string? codCliente,
+        string? codClientesCsv,
+        string? codVendedor,
+        string? correlativo,
+        int offset,
+        int take,
+        CancellationToken cancellationToken)
+        => LoadNativeCobrosInternalAsync(
+            conn, hasActive, hasHistory, codCliente, codClientesCsv, codVendedor, correlativo, offset, take, includeTotal: true, cancellationToken);
+
+    private async Task<(List<Cobro> Items, int TotalCount)> LoadNativeCobrosInternalAsync(
+        System.Data.Common.DbConnection conn,
+        bool hasActive,
+        bool hasHistory,
+        string? codCliente,
+        string? codClientesCsv,
+        string? codVendedor,
+        string? correlativo,
+        int? offset,
+        int? take,
+        bool includeTotal,
+        CancellationToken cancellationToken)
+    {
+        if (!hasActive && !hasHistory)
+            return ([], 0);
+
+        var hasFacturas = hasActive && await CanSelectAsync(conn, "dbo.CalenReportFacturas", cancellationToken);
+        var hasFacturasHist = hasHistory && await CanSelectAsync(conn, "dbo.CalenReportFacturasHistorico", cancellationToken);
         var hasEvidencia = await CanSelectAsync(conn, "dbo.CalenlEvidenciaCobrosFactura", cancellationToken)
             && await ColumnExistsAsync(conn, "dbo.CalenlEvidenciaCobrosFactura", "RutaEvidencia", cancellationToken);
-        var filters = new List<string>();
-        using var cmd = conn.CreateCommand();
 
+        using var cmd = conn.CreateCommand();
+        var filters = new List<string>();
         if (!string.IsNullOrWhiteSpace(codCliente))
         {
             filters.Add("RTRIM(c.CodigoCliente) = @CodCliente");
             AddParam(cmd, "@CodCliente", codCliente.Trim());
+        }
+        if (!string.IsNullOrWhiteSpace(codClientesCsv))
+        {
+            filters.Add("RTRIM(c.CodigoCliente) IN (SELECT LTRIM(RTRIM(value)) FROM STRING_SPLIT(@ClientsCsv, ','))");
+            AddParam(cmd, "@ClientsCsv", codClientesCsv);
         }
         if (!string.IsNullOrWhiteSpace(codVendedor))
         {
@@ -421,29 +503,35 @@ SELECT @cobroRows;";
             AddParam(cmd, "@Corr", correlativo.Trim());
         }
 
-        var where = filters.Count > 0 ? $" WHERE {string.Join(" AND ", filters)}" : string.Empty;
-        var topClause = top.HasValue ? $"TOP ({top.Value}) " : string.Empty;
-        var eviSelect = hasEvidencia ? "ISNULL(ev.RutaEvidencia, '')" : "''";
-        var eviApply = hasEvidencia
-            ? (hasFacturas
-                ? @"
+        string BuildBranchSql(string cobrosTable, string? facturasTable, bool excludeActive)
+        {
+            var branchFilters = new List<string>(filters);
+            if (excludeActive && hasActive)
+                branchFilters.Add("NOT EXISTS (SELECT 1 FROM dbo.CalenReportCobros ac WHERE RTRIM(ac.Correlativo) = RTRIM(c.Correlativo))");
+            var where = branchFilters.Count > 0 ? $" WHERE {string.Join(" AND ", branchFilters)}" : string.Empty;
+
+            var eviSelect = hasEvidencia ? "ISNULL(ev.RutaEvidencia, '')" : "''";
+            var eviApply = hasEvidencia
+                ? (!string.IsNullOrWhiteSpace(facturasTable)
+                    ? @"
 OUTER APPLY (
     SELECT TOP 1 RTRIM(e.RutaEvidencia) AS RutaEvidencia
     FROM dbo.CalenlEvidenciaCobrosFactura e
     WHERE RTRIM(e.Correlativo) = RTRIM(c.Correlativo)
       AND (NULLIF(RTRIM(ISNULL(f.Identificador, '')), '') IS NULL OR RTRIM(e.IdentificadorPago) = RTRIM(f.Identificador))
 ) ev"
-                : @"
+                    : @"
 OUTER APPLY (
     SELECT TOP 1 RTRIM(e.RutaEvidencia) AS RutaEvidencia
     FROM dbo.CalenlEvidenciaCobrosFactura e
     WHERE RTRIM(e.Correlativo) = RTRIM(c.Correlativo)
 ) ev")
-            : string.Empty;
+                : string.Empty;
 
-        cmd.CommandText = hasFacturas
-            ? $@"
-SELECT {topClause}
+            if (!string.IsNullOrWhiteSpace(facturasTable))
+            {
+                return $@"
+SELECT
     RTRIM(ISNULL(c.Correlativo, '')) AS Correlativo,
     RTRIM(ISNULL(c.CodigoCliente, '')) AS CodigoCliente,
     RTRIM(ISNULL(c.CodigoVendedor, '')) AS CodigoVendedor,
@@ -463,11 +551,12 @@ SELECT {topClause}
         ELSE ''
     END AS FirmaFlag,
     ISNULL(f.NTarjeta, 0) AS NTarjeta
-FROM dbo.CalenReportCobros c
-LEFT JOIN dbo.CalenReportFacturas f ON RTRIM(f.Correlativo) = RTRIM(c.Correlativo){eviApply}{where}
-ORDER BY c.Fecha DESC, c.Correlativo DESC;"
-            : $@"
-SELECT {topClause}
+FROM {cobrosTable} c
+LEFT JOIN {facturasTable} f ON RTRIM(f.Correlativo) = RTRIM(c.Correlativo){eviApply}{where}";
+            }
+
+            return $@"
+SELECT
     RTRIM(ISNULL(c.Correlativo, '')) AS Correlativo,
     RTRIM(ISNULL(c.CodigoCliente, '')) AS CodigoCliente,
     RTRIM(ISNULL(c.CodigoVendedor, '')) AS CodigoVendedor,
@@ -476,7 +565,7 @@ SELECT {topClause}
     RTRIM(ISNULL(c.Estado, 'PENDIENTE')) AS Estado,
     RTRIM(ISNULL(c.Observaciones, '')) AS Observaciones,
     '' AS Factura,
-    CONVERT(decimal(18,2), 0) AS Abono,
+    CONVERT(decimal(18,2), 0) AS MontoAbono,
     '1' AS Identificador,
     'Efectivo' AS TipoPago,
     CONVERT(int, 0) AS NCheque,
@@ -487,10 +576,31 @@ SELECT {topClause}
         ELSE ''
     END AS FirmaFlag,
     CONVERT(int, 0) AS NTarjeta
-FROM dbo.CalenReportCobros c{eviApply}{where}
-ORDER BY c.Fecha DESC, c.Correlativo DESC;";
+FROM {cobrosTable} c{eviApply}{where}";
+        }
+
+        var branches = new List<string>(2);
+        if (hasActive)
+            branches.Add(BuildBranchSql("dbo.CalenReportCobros", hasFacturas ? "dbo.CalenReportFacturas" : null, excludeActive: false));
+        if (hasHistory)
+            branches.Add(BuildBranchSql("dbo.CalenReportCobrosHistorico", hasFacturasHist ? "dbo.CalenReportFacturasHistorico" : null, excludeActive: true));
+
+        var unionSql = string.Join("\nUNION ALL\n", branches);
+        var pagingSql = offset.HasValue && take.HasValue
+            ? $"\nOFFSET {offset.Value} ROWS FETCH NEXT {take.Value} ROWS ONLY"
+            : string.Empty;
+        var countCol = includeTotal ? ", COUNT(*) OVER() AS __TotalCount" : string.Empty;
+
+        cmd.CommandText = $@"
+WITH Combined AS (
+{unionSql}
+)
+SELECT *{countCol}
+FROM Combined
+ORDER BY Fecha DESC, Correlativo DESC{pagingSql};";
 
         var list = new List<Cobro>();
+        int? totalCount = null;
         using (var reader = await cmd.ExecuteReaderAsync(cancellationToken))
         {
             while (await reader.ReadAsync(cancellationToken))
@@ -510,6 +620,8 @@ ORDER BY c.Fecha DESC, c.Correlativo DESC;";
                 var rutaEvi = reader.IsDBNull(12) ? null : reader.GetString(12);
                 var firmaFlag = reader.IsDBNull(13) ? null : reader.GetString(13);
                 var nTarjeta = reader.IsDBNull(14) ? 0 : Convert.ToInt32(reader.GetValue(14));
+                if (includeTotal && totalCount is null)
+                    totalCount = Convert.ToInt32(reader.GetValue(15));
 
                 var monto = abono > 0 ? abono : totalHeader;
                 var facturaId = !string.IsNullOrWhiteSpace(numFactura)
@@ -568,7 +680,18 @@ ORDER BY c.Fecha DESC, c.Correlativo DESC;";
             }
         }
 
-        return list;
+        var finalTotal = totalCount ?? list.Count;
+        if (includeTotal && list.Count == 0 && offset is > 0)
+        {
+            using var countCmd = conn.CreateCommand();
+            foreach (System.Data.Common.DbParameter p in cmd.Parameters)
+                AddParam(countCmd, p.ParameterName, p.Value);
+            countCmd.CommandText = $"SELECT COUNT_BIG(*) FROM ({unionSql}) AS c;";
+            var cObj = await countCmd.ExecuteScalarAsync(cancellationToken);
+            finalTotal = cObj is null || cObj == DBNull.Value ? 0 : Convert.ToInt32(cObj);
+        }
+
+        return (list, finalTotal);
     }
 
     private async Task<System.Data.Common.DbConnection> OpenConnectionAsync(CancellationToken cancellationToken)
@@ -608,7 +731,7 @@ ORDER BY c.Fecha DESC, c.Correlativo DESC;";
 
     private static PaymentStatus MapNativePaymentStatus(string? estado) => (estado ?? string.Empty).Trim().ToUpperInvariant() switch
     {
-        "APLICADO" or "APPLIED" or "PROCESADO" or "PAGADO" => PaymentStatus.Applied,
+        "APLICADO" or "APPLIED" or "PROCESADO" or "PAGADO" or "FINALIZADO" => PaymentStatus.Applied,
         "ANULADO" or "RECHAZADO" or "REJECTED" => PaymentStatus.Rejected,
         _ => PaymentStatus.Pending
     };
@@ -627,51 +750,84 @@ ORDER BY c.Fecha DESC, c.Correlativo DESC;";
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = dbTx;
         cmd.CommandText = @"
-IF OBJECT_ID('dbo.CorrelativosApp', 'U') IS NOT NULL
+DECLARE @maxExistente int = 0;
+
+IF OBJECT_ID('dbo.CalenReportCobros', 'U') IS NOT NULL
+   AND HAS_PERMS_BY_NAME('dbo.CalenReportCobros', 'OBJECT', 'SELECT') = 1
 BEGIN
-    DECLARE @raw varchar(50);
-    SELECT @raw = Correlativo
-    FROM dbo.CorrelativosApp WITH (UPDLOCK, HOLDLOCK)
-    WHERE App = 'Planeador';
-
-    DECLARE @num int = TRY_CONVERT(int, REPLACE(UPPER(ISNULL(@raw, '')), 'CI', ''));
-
-    IF OBJECT_ID('dbo.CalenReportCobros', 'U') IS NOT NULL
-    BEGIN
-        DECLARE @maxExistente int;
-        SELECT @maxExistente = MAX(TRY_CONVERT(int, SUBSTRING(LTRIM(RTRIM(Correlativo)), 3, 20)))
-        FROM dbo.CalenReportCobros WITH (UPDLOCK, HOLDLOCK)
-        WHERE Correlativo LIKE 'CI[0-9]%'
-          AND LEN(LTRIM(RTRIM(Correlativo))) <= 9;
-
-        IF @num IS NULL OR (@maxExistente IS NOT NULL AND @num <= @maxExistente)
-            SET @num = ISNULL(@maxExistente, 3857) + 1;
-    END
-    ELSE IF @num IS NULL OR @num <= 0
-    BEGIN
-        SET @num = 1;
-    END
-
-    DECLARE @assigned varchar(50) = 'CI' + RIGHT('000000' + CONVERT(varchar(20), @num), 6);
-    DECLARE @nextFormatted varchar(50) = 'CI' + RIGHT('000000' + CONVERT(varchar(20), @num + 1), 6);
-
-    IF EXISTS (SELECT 1 FROM dbo.CorrelativosApp WHERE App = 'Planeador')
-        UPDATE dbo.CorrelativosApp SET Correlativo = @nextFormatted WHERE App = 'Planeador';
-    ELSE
-        INSERT INTO dbo.CorrelativosApp (Correlativo, App) VALUES (@nextFormatted, 'Planeador');
-
-    SELECT @assigned;
-END
-ELSE IF OBJECT_ID('dbo.CalenReportCobros', 'U') IS NOT NULL
-BEGIN
-    DECLARE @maxCobro int;
-    SELECT @maxCobro = MAX(TRY_CONVERT(int, SUBSTRING(LTRIM(RTRIM(Correlativo)), 3, 20)))
+    DECLARE @maxAct int;
+    SELECT @maxAct = MAX(TRY_CONVERT(int, SUBSTRING(LTRIM(RTRIM(Correlativo)), 3, 20)))
     FROM dbo.CalenReportCobros WITH (UPDLOCK, HOLDLOCK)
     WHERE Correlativo LIKE 'CI[0-9]%'
       AND LEN(LTRIM(RTRIM(Correlativo))) <= 9;
+    IF ISNULL(@maxAct, 0) > @maxExistente SET @maxExistente = @maxAct;
+END
 
-    DECLARE @nextCobro int = ISNULL(@maxCobro, 0) + 1;
-    SELECT 'CI' + RIGHT('000000' + CONVERT(varchar(20), @nextCobro), 6);
+IF OBJECT_ID('dbo.CalenReportCobrosHistorico', 'U') IS NOT NULL
+   AND HAS_PERMS_BY_NAME('dbo.CalenReportCobrosHistorico', 'OBJECT', 'SELECT') = 1
+BEGIN
+    DECLARE @maxHist int;
+    SELECT @maxHist = MAX(TRY_CONVERT(int, SUBSTRING(LTRIM(RTRIM(Correlativo)), 3, 20)))
+    FROM dbo.CalenReportCobrosHistorico WITH (UPDLOCK, HOLDLOCK)
+    WHERE Correlativo LIKE 'CI[0-9]%'
+      AND LEN(LTRIM(RTRIM(Correlativo))) <= 9;
+    IF ISNULL(@maxHist, 0) > @maxExistente SET @maxExistente = @maxHist;
+END
+
+DECLARE @raw varchar(50) = NULL;
+DECLARE @num int = NULL;
+
+IF OBJECT_ID('dbo.CorelativosApp', 'U') IS NOT NULL
+   AND HAS_PERMS_BY_NAME('dbo.CorelativosApp', 'OBJECT', 'SELECT') = 1
+BEGIN
+    SELECT @raw = Correlativo
+    FROM dbo.CorelativosApp WITH (UPDLOCK, HOLDLOCK)
+    WHERE App = 'Planeador';
+    SET @num = TRY_CONVERT(int, REPLACE(UPPER(ISNULL(@raw, '')), 'CI', ''));
+
+    IF @num IS NULL OR @num <= @maxExistente
+        SET @num = (CASE WHEN @maxExistente > 0 THEN @maxExistente ELSE 3857 END) + 1;
+
+    DECLARE @assigned1 varchar(50) = 'CI' + RIGHT('000000' + CONVERT(varchar(20), @num), 6);
+    DECLARE @next1 varchar(50) = 'CI' + RIGHT('000000' + CONVERT(varchar(20), @num + 1), 6);
+
+    IF HAS_PERMS_BY_NAME('dbo.CorelativosApp', 'OBJECT', 'UPDATE') = 1
+    BEGIN
+        IF EXISTS (SELECT 1 FROM dbo.CorelativosApp WHERE App = 'Planeador')
+            UPDATE dbo.CorelativosApp SET Correlativo = @next1 WHERE App = 'Planeador';
+        ELSE IF HAS_PERMS_BY_NAME('dbo.CorelativosApp', 'OBJECT', 'INSERT') = 1
+            INSERT INTO dbo.CorelativosApp (Correlativo, App) VALUES (@next1, 'Planeador');
+    END
+
+    SELECT @assigned1;
+END
+ELSE IF OBJECT_ID('dbo.CorrelativosApp', 'U') IS NOT NULL
+   AND HAS_PERMS_BY_NAME('dbo.CorrelativosApp', 'OBJECT', 'SELECT') = 1
+BEGIN
+    SELECT @raw = Correlativo
+    FROM dbo.CorrelativosApp WITH (UPDLOCK, HOLDLOCK)
+    WHERE App = 'Planeador';
+    SET @num = TRY_CONVERT(int, REPLACE(UPPER(ISNULL(@raw, '')), 'CI', ''));
+
+    IF @num IS NULL OR @num <= @maxExistente
+        SET @num = (CASE WHEN @maxExistente > 0 THEN @maxExistente ELSE 3857 END) + 1;
+
+    DECLARE @assigned2 varchar(50) = 'CI' + RIGHT('000000' + CONVERT(varchar(20), @num), 6);
+    DECLARE @next2 varchar(50) = 'CI' + RIGHT('000000' + CONVERT(varchar(20), @num + 1), 6);
+
+    IF HAS_PERMS_BY_NAME('dbo.CorrelativosApp', 'OBJECT', 'UPDATE') = 1
+    BEGIN
+        IF EXISTS (SELECT 1 FROM dbo.CorrelativosApp WHERE App = 'Planeador')
+            UPDATE dbo.CorrelativosApp SET Correlativo = @next2 WHERE App = 'Planeador';
+        ELSE IF HAS_PERMS_BY_NAME('dbo.CorrelativosApp', 'OBJECT', 'INSERT') = 1
+            INSERT INTO dbo.CorrelativosApp (Correlativo, App) VALUES (@next2, 'Planeador');
+    END
+
+    SELECT @assigned2;
+END
+ELSE IF @maxExistente > 0
+BEGIN
+    SELECT 'CI' + RIGHT('000000' + CONVERT(varchar(20), @maxExistente + 1), 6);
 END
 ELSE
 BEGIN

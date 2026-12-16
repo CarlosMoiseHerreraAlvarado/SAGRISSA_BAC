@@ -38,29 +38,39 @@ public sealed class CobrosController(
             ? CurrentUserCodVendedor
             : FirstNonEmpty(codVendedor);
 
-        var allowed = await GetAllowedCustomerCodes(cancellationToken);
         IReadOnlyCollection<Cobro> items;
 
-        if (!string.IsNullOrWhiteSpace(codCliente))
+        if (DivisionScopeHelper.IsSeller(CurrentUserRole) && string.IsNullOrWhiteSpace(codCliente))
         {
-            var trimmedClient = codCliente.Trim();
-            if (allowed is not null && !allowed.Contains(trimmedClient))
-            {
-                return Ok(new { success = true, message = "Cobros obtenidos.", data = Array.Empty<object>() });
-            }
-            items = (await cobroRepository.ObtenerPaginadoAsync(page, size, trimmedClient, effectiveSeller, cancellationToken)).Items;
-        }
-        else if (allowed is null)
-        {
-            items = (await cobroRepository.ObtenerPaginadoAsync(page, size, null, effectiveSeller, cancellationToken)).Items;
-        }
-        else if (allowed.Count == 0)
-        {
-            items = [];
+            items = string.IsNullOrWhiteSpace(effectiveSeller)
+                ? []
+                : (await cobroRepository.ObtenerPaginadoAsync(page, size, null, effectiveSeller, cancellationToken)).Items;
         }
         else
         {
-            items = (await cobroRepository.ObtenerPorClientesAsync(allowed, page, size, effectiveSeller, cancellationToken)).Items;
+            var allowed = await GetAllowedCustomerCodes(cancellationToken);
+
+            if (!string.IsNullOrWhiteSpace(codCliente))
+            {
+                var trimmedClient = codCliente.Trim();
+                if (allowed is not null && !allowed.Contains(trimmedClient))
+                {
+                    return Ok(new { success = true, message = "Cobros obtenidos.", data = Array.Empty<object>() });
+                }
+                items = (await cobroRepository.ObtenerPaginadoAsync(page, size, trimmedClient, effectiveSeller, cancellationToken)).Items;
+            }
+            else if (allowed is null)
+            {
+                items = (await cobroRepository.ObtenerPaginadoAsync(page, size, null, effectiveSeller, cancellationToken)).Items;
+            }
+            else if (allowed.Count == 0)
+            {
+                items = [];
+            }
+            else
+            {
+                items = (await cobroRepository.ObtenerPorClientesAsync(allowed, page, size, effectiveSeller, cancellationToken)).Items;
+            }
         }
 
         var data = items.Select(MapCobro).ToList();

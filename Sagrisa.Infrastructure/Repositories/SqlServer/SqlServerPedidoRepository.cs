@@ -256,28 +256,29 @@ public sealed class SqlServerPedidoRepository(
             var conn = await OpenConnectionAsync(cancellationToken);
             using var cmd = conn.CreateCommand();
             cmd.CommandText = @"
+DECLARE @next numeric(18,0) = NULL;
 IF OBJECT_ID('dbo.Correlativo1', 'U') IS NOT NULL
+   AND HAS_PERMS_BY_NAME('dbo.Correlativo1', 'OBJECT', 'SELECT') = 1
+   AND HAS_PERMS_BY_NAME('dbo.Correlativo1', 'OBJECT', 'UPDATE') = 1
 BEGIN
-    DECLARE @next numeric(18,0);
     UPDATE dbo.Correlativo1 WITH (UPDLOCK, HOLDLOCK)
     SET @next = TRY_CONVERT(numeric(18,0), NumSiguiente),
         NumSiguiente = TRY_CONVERT(numeric(18,0), NumSiguiente) + 1
     WHERE RTRIM(Pais) = @p AND RTRIM(IdCorrelativo) = 'PEDIDO';
-
-    IF @next IS NULL AND OBJECT_ID('dbo.PedidoEncabezado', 'U') IS NOT NULL
-    BEGIN
-        SELECT @next = ISNULL(MAX(NumPedido), 230075) + 1
-        FROM dbo.PedidoEncabezado WITH (UPDLOCK, HOLDLOCK)
-        WHERE RTRIM(Pais) = @p;
-    END
-    SELECT CONVERT(varchar(20), @next);
 END
-ELSE IF OBJECT_ID('dbo.PedidoEncabezado', 'U') IS NOT NULL
+
+IF @next IS NULL
 BEGIN
-    SELECT CONVERT(varchar(20), ISNULL(MAX(NumPedido), 230075) + 1)
-    FROM dbo.PedidoEncabezado WITH (UPDLOCK, HOLDLOCK)
-    WHERE RTRIM(Pais) = @p;
-END";
+    DECLARE @maxAct numeric(18,0) = 0;
+    DECLARE @maxHist numeric(18,0) = 0;
+    IF OBJECT_ID('dbo.PedidoEncabezado', 'U') IS NOT NULL AND HAS_PERMS_BY_NAME('dbo.PedidoEncabezado', 'OBJECT', 'SELECT') = 1
+        SELECT @maxAct = ISNULL(MAX(NumPedido), 0) FROM dbo.PedidoEncabezado WITH (UPDLOCK, HOLDLOCK) WHERE RTRIM(Pais) = @p;
+    IF OBJECT_ID('dbo.PedidoEncabezadoH', 'U') IS NOT NULL AND HAS_PERMS_BY_NAME('dbo.PedidoEncabezadoH', 'OBJECT', 'SELECT') = 1
+        SELECT @maxHist = ISNULL(MAX(NumPedido), 0) FROM dbo.PedidoEncabezadoH WHERE RTRIM(Pais) = @p;
+    DECLARE @maxAll numeric(18,0) = CASE WHEN @maxAct >= @maxHist THEN @maxAct ELSE @maxHist END;
+    SET @next = (CASE WHEN @maxAll > 230075 THEN @maxAll ELSE 230075 END) + 1;
+END
+SELECT CONVERT(varchar(20), @next);";
             AddParam(cmd, "@p", paisParam);
             var result = await cmd.ExecuteScalarAsync(cancellationToken);
             if (result != null && result != DBNull.Value && !string.IsNullOrWhiteSpace(result.ToString()))
