@@ -134,6 +134,7 @@ namespace Sagrisa.Infrastructure
                     options.UseSqlServer(connectionString, sql =>
                         sql.EnableRetryOnFailure(3, TimeSpan.FromSeconds(5), null)));
 
+                services.AddScoped<ICobroEmailNotifier, CobroEmailNotifier>();
                 RegisterSqlServerRepositories(services);
             }
             else

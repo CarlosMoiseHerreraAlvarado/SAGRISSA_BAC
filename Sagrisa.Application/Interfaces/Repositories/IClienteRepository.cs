@@ -9,6 +9,10 @@ namespace Sagrisa.Application.Interfaces.Repositories
         Task<IReadOnlyCollection<Cliente>> ObtenerTodosAsync(CancellationToken cancellationToken = default);
         Task<PagedResult<Cliente>> ObtenerPaginadoAsync(int pageNumber, int pageSize, string? vendedor, string? query, CancellationToken cancellationToken = default);
         Task<Cliente?> ObtenerPorCodigoAsync(string codigo, CancellationToken cancellationToken = default);
+        Task<Cliente?> ObtenerPorCodigoGuatemalaAsync(string codigo, CancellationToken cancellationToken = default)
+            => ObtenerPorCodigoAsync(codigo, cancellationToken);
+        Task<Cliente?> ObtenerPorCodigoElSalvadorAsync(string codigo, CancellationToken cancellationToken = default)
+            => ObtenerPorCodigoAsync(codigo, cancellationToken);
         Task<IReadOnlyCollection<Cliente>> ObtenerPorVendedorAsync(string codVendedor, CancellationToken cancellationToken = default);
         Task<bool> ActualizarDeudaAsync(string codCliente, decimal montoPagado, CancellationToken cancellationToken = default);
         Task<ClienteResumenFinancieroDto?> ObtenerResumenFinancieroAsync(string codCliente, CancellationToken cancellationToken = default)

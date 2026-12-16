@@ -168,6 +168,12 @@ namespace Sagrisa.Infrastructure.Repositories
             return Task.FromResult(cliente);
         }
 
+        public Task<Cliente?> ObtenerPorCodigoGuatemalaAsync(string codigo, CancellationToken cancellationToken = default)
+            => ObtenerPorCodigoAsync(codigo, cancellationToken);
+
+        public Task<Cliente?> ObtenerPorCodigoElSalvadorAsync(string codigo, CancellationToken cancellationToken = default)
+            => ObtenerPorCodigoAsync(codigo, cancellationToken);
+
         public Task<IReadOnlyCollection<Cliente>> ObtenerPorVendedorAsync(string codVendedor, CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(codVendedor))

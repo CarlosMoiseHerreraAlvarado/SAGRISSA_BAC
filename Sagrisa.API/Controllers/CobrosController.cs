@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Mvc;
 using Sagrisa.Application.Common;
 using Sagrisa.Application.DTOs.Cobros;
 using Sagrisa.Application.Interfaces.Repositories;
+using Sagrisa.Application.Interfaces.Services;
 using Sagrisa.Domain.Entities;
 using Sagrisa.Domain.Enums;
 
@@ -19,7 +20,9 @@ public sealed class CobrosController(
     IClienteRepository clienteRepository,
     IUsuarioRepository usuarioRepository,
     IAuditEventRepository? auditEventRepository = null,
-    IConfiguration? configuration = null) : SagrisaBaseController
+    IConfiguration? configuration = null,
+    ICobroEmailNotifier? cobroEmailNotifier = null,
+    ILogger<CobrosController>? logger = null) : SagrisaBaseController
 {
     private const int MaxReceiptBytes = 5 * 1024 * 1024; // 5 MB
     private const int MaxSignatureChars = 700_000;       // ~512 KB Base64
@@ -357,6 +360,11 @@ public sealed class CobrosController(
 
         var lineas = BuildAllocatedInvoiceLines(idempotencyId, invoiceEntries, paymentInputs);
 
+        var (emailCountry, notificationRecipient) = await ResolveEmailRecipientForRegistrationAsync(
+            targetCustomerCode,
+            FirstNonEmpty(request.Correo, request.Email),
+            cancellationToken);
+
         var montoLetras = MontoEnLetrasHelper.Convertir(montoTotal);
         var command = new CalenReciboCommand(
             IdempotencyId: idempotencyId,
@@ -374,7 +382,9 @@ public sealed class CobrosController(
             ComprobanteRutaPrincipal: savedEvidencePath,
             FirmaDataUrlPrincipal: clientSigBytes is not null ? "firmado-cliente" : (sellerSigBytes is not null ? "firmado-vendedor" : null),
             Lineas: lineas,
-            Evidencias: evidencias);
+            Evidencias: evidencias,
+            Pais: emailCountry,
+            CorreoDestinoNotificacion: notificationRecipient);
 
         CalenReciboResult recResult;
         try
@@ -454,6 +464,7 @@ public sealed class CobrosController(
             var applied = await cobroRepository.AplicarAsync(id, cancellationToken);
             if (applied is null) return BadRequest(new { success = false, message = "No se pudo aplicar el pago a la factura." });
             cobro = applied;
+            await TrySendCobroReceiptEmailAsync(cobro, cancellationToken);
         }
         else if (status != PaymentStatus.Applied && cobro.Status == PaymentStatus.Applied)
         {
@@ -504,6 +515,68 @@ public sealed class CobrosController(
         if (item.InvoiceId.HasValue) return await facturaRepository.ObtenerPorIdAsync(item.InvoiceId.Value, cancellationToken);
         var number = FirstNonEmpty(item.NumFactura, item.InvoiceNumber);
         return string.IsNullOrWhiteSpace(number) ? null : await facturaRepository.ObtenerPorNumeroAsync(number, cancellationToken);
+    }
+
+    private async Task<(string Country, string? Recipient)> ResolveEmailRecipientForRegistrationAsync(
+        string codCliente,
+        string? requestCorreo,
+        CancellationToken cancellationToken)
+    {
+        var country = codCliente.Trim().StartsWith("GT", StringComparison.OrdinalIgnoreCase)
+            ? "GUATEMALA"
+            : "EL SALVADOR";
+
+        if (!string.IsNullOrWhiteSpace(requestCorreo))
+            return (country, requestCorreo.Trim());
+
+        var cliente = country == "GUATEMALA"
+            ? await clienteRepository.ObtenerPorCodigoGuatemalaAsync(codCliente, cancellationToken)
+            : await clienteRepository.ObtenerPorCodigoElSalvadorAsync(codCliente, cancellationToken);
+
+        var correoCliente = string.IsNullOrWhiteSpace(cliente?.Correo) ? null : cliente.Correo.Trim();
+        return (country, correoCliente);
+    }
+
+    private async Task TrySendCobroReceiptEmailAsync(Cobro cobro, CancellationToken cancellationToken)
+    {
+        if (cobroEmailNotifier is null)
+            return;
+
+        var correlativo = ExtractCorrelativo(cobro.Referencia);
+        if (string.IsNullOrWhiteSpace(correlativo))
+            return;
+
+        try
+        {
+            var receiptCobros = await cobroRepository.ObtenerPorCorrelativoAsync(correlativo, cancellationToken);
+            if (receiptCobros.Count == 0)
+                receiptCobros = [cobro];
+
+            var cliente = await clienteRepository.ObtenerPorCodigoAsync(cobro.CodCliente, cancellationToken);
+            var clientName = !string.IsNullOrWhiteSpace(cliente?.NomCliente)
+                ? cliente.NomCliente.Trim()
+                : cobro.CodCliente;
+            var total = receiptCobros.Sum(x => x.Monto);
+            var invoiceLines = receiptCobros
+                .Select(x => new CobroEmailReceiptLine(x.NumFactura, x.Monto))
+                .ToList();
+
+            await cobroEmailNotifier.SendPendingAsync(
+                new CobroEmailReceipt(
+                    correlativo,
+                    string.Empty,
+                    clientName,
+                    total,
+                    MontoEnLetrasHelper.Convertir(total),
+                    invoiceLines,
+                    null,
+                    receiptCobros.Min(x => x.CreatedAt)),
+                cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            logger?.LogWarning(ex, "Error al notificar por correo el cobro {Correlativo}; el estado aplicado se mantiene.", correlativo);
+        }
     }
 
     private Task<HashSet<string>?> GetAllowedCustomerCodes(CancellationToken cancellationToken) =>

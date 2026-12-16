@@ -27,9 +27,16 @@ public sealed class CorreosPendientesProcessor(
     IGraphEmailSender emailSender,
     IOptions<MicrosoftGraphSettings> options,
     ILogger<CorreosPendientesProcessor> logger,
-    IOutlookEmailSender? outlookEmailSender = null)
+    IOutlookEmailSender? outlookEmailSender = null,
+    IOptions<Microsoft365Options>? m365Options = null)
 {
     private readonly MicrosoftGraphSettings _settings = options.Value;
+    private readonly Microsoft365Options? _m365 = m365Options?.Value;
+
+    public string ResolveActiveSenderEmail() =>
+        outlookEmailSender is not null && !string.IsNullOrWhiteSpace(_m365?.Outlook.SenderUserId)
+            ? _m365.Outlook.SenderUserId.Trim()
+            : (_settings.SenderEmail ?? string.Empty).Trim();
 
     public async Task<CorreosBatchResult> ProcessPendingBatchAsync(CancellationToken cancellationToken = default)
     {
@@ -49,7 +56,8 @@ public sealed class CorreosPendientesProcessor(
                 return new CorreosBatchResult(0, 0, 0, 0);
         }
 
-        var pendingItems = new List<(int Id, decimal NumPedido, string Pais)>();
+        var canWriteBitacora = await CanInsertBitacoraAsync(connection, cancellationToken);
+        var pendingItems = new List<(int Id, decimal NumPedido, string Pais, DateTime FechaRegistro)>();
         var batchSize = Math.Clamp(_settings.BatchSize, 1, 100);
 
         const string lockResource = "Sagrisa_CorreosPendientes_Worker";
@@ -67,12 +75,16 @@ public sealed class CorreosPendientesProcessor(
         {
             using (var selectCmd = connection.CreateCommand())
             {
-                selectCmd.CommandText = @"
-SELECT TOP (@BatchSize) Id, NumPedido, RTRIM(ISNULL(Pais, N'')) AS Pais
-FROM dbo.CorreosPendientes WITH (READPAST)
-WHERE Procesado = 0
-ORDER BY Id ASC;";
+                selectCmd.CommandText = BuildPendingSelectQuery(_settings.MinimumPendingId, _settings.MinimumFechaRegistro);
                 AddParam(selectCmd, "@BatchSize", batchSize);
+                if (_settings.MinimumPendingId is > 0)
+                {
+                    AddParam(selectCmd, "@MinimumPendingId", _settings.MinimumPendingId.Value);
+                }
+                if (_settings.MinimumFechaRegistro.HasValue)
+                {
+                    AddParam(selectCmd, "@MinimumFechaRegistro", _settings.MinimumFechaRegistro.Value);
+                }
 
                 using var reader = await selectCmd.ExecuteReaderAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken))
@@ -80,7 +92,8 @@ ORDER BY Id ASC;";
                     pendingItems.Add((
                         reader.GetInt32(0),
                         reader.GetDecimal(1),
-                        reader.GetString(2).Trim()
+                        reader.GetString(2).Trim(),
+                        reader.GetDateTime(3)
                     ));
                 }
             }
@@ -93,6 +106,7 @@ ORDER BY Id ASC;";
             foreach (var item in pendingItems)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                string? correoDestino = null;
 
                 try
                 {
@@ -109,6 +123,9 @@ ORDER BY Id ASC;";
 
                     if (currentOrders.Count > 0)
                     {
+                        if (!string.Equals(ResolveActiveSenderEmail(), "iabot@sagrisa.com", StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidOperationException("El remitente configurado para pedidos debe ser iabot@sagrisa.com.");
+
                         var subject = $"Pedido Móvil No: {item.NumPedido.ToString("0", CultureInfo.InvariantCulture)}";
                         var html = BuildPedidoEmailHtml(item.NumPedido, currentOrders, pendingOrders);
 
@@ -122,6 +139,8 @@ ORDER BY Id ASC;";
                         {
                             throw new InvalidOperationException($"El vendedor del pedido {item.NumPedido:0} ({item.Pais}) no tiene correo configurado en dbo.UsuariosMovil.");
                         }
+
+                        correoDestino = string.Join("; ", recipients);
 
                         foreach (var recipient in recipients)
                         {
@@ -148,6 +167,20 @@ ORDER BY Id ASC;";
                         }
 
                         sent++;
+
+                        if (canWriteBitacora)
+                        {
+                            await TryInsertBitacoraAsync(
+                                connection,
+                                item.NumPedido,
+                                item.FechaRegistro,
+                                processedAtUtcOrSqlNow: true,
+                                errorMessage: null,
+                                item.Pais,
+                                correoDestino,
+                                ResolveActiveSenderEmail(),
+                                cancellationToken);
+                        }
                     }
 
                     await MarkProcessedAsync(connection, item.Id, cancellationToken);
@@ -158,6 +191,19 @@ ORDER BY Id ASC;";
                     errors++;
                     logger.LogWarning(ex, "Error procesando CorreosPendientes Id={Id} NumPedido={NumPedido} Pais={Pais}", item.Id, item.NumPedido, item.Pais);
                     await RecordErrorAsync(connection, item.Id, ex.Message, cancellationToken);
+                    if (canWriteBitacora)
+                    {
+                        await TryInsertBitacoraAsync(
+                            connection,
+                            item.NumPedido,
+                            item.FechaRegistro,
+                            processedAtUtcOrSqlNow: false,
+                            errorMessage: ex.Message,
+                            item.Pais,
+                            correoDestino,
+                            ResolveActiveSenderEmail(),
+                            cancellationToken);
+                    }
                 }
             }
 
@@ -213,15 +259,17 @@ EXEC sys.sp_releaseapplock
     {
         if (string.IsNullOrWhiteSpace(pais)) return false;
         var normalized = NormalizeCountry(pais);
-        var enabled = _settings.EnabledCountries ?? ["GUATEMALA"];
+        // ponytail: la configuración solo puede reducir el alcance fijo a Guatemala y El Salvador.
+        if (normalized is not ("GUATEMALA" or "EL SALVADOR")) return false;
+        var enabled = _settings.EnabledCountries ?? ["GUATEMALA", "EL SALVADOR"];
         return enabled.Any(c => string.Equals(NormalizeCountry(c), normalized, StringComparison.OrdinalIgnoreCase));
     }
 
     public static string NormalizeCountry(string? pais)
     {
         var p = (pais ?? string.Empty).Trim().ToUpperInvariant();
-        if (p is "GT" || p.Contains("GUAT")) return "GUATEMALA";
-        if (p is "SV" || p.Contains("SALV")) return "EL SALVADOR";
+        if (p is "GT" or "GUATEMALA") return "GUATEMALA";
+        if (p is "SV" or "EL SALVADOR") return "EL SALVADOR";
         return p;
     }
 
@@ -381,6 +429,84 @@ WHERE Id = @Id;";
         AddParam(cmd, "@Error", safeMsg);
         AddParam(cmd, "@Id", id);
         await cmd.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static async Task<bool> CanInsertBitacoraAsync(
+        System.Data.Common.DbConnection connection,
+        CancellationToken cancellationToken)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = @"
+SELECT CASE
+    WHEN OBJECT_ID('dbo.BitacoraCorreosEnviados', 'U') IS NOT NULL
+     AND HAS_PERMS_BY_NAME('dbo.BitacoraCorreosEnviados', 'OBJECT', 'INSERT') = 1
+    THEN 1
+    ELSE 0
+END;";
+        var result = await cmd.ExecuteScalarAsync(cancellationToken);
+        return result is not null && result != DBNull.Value && Convert.ToInt32(result) == 1;
+    }
+
+    private async Task TryInsertBitacoraAsync(
+        System.Data.Common.DbConnection connection,
+        decimal numPedido,
+        DateTime fechaRegistro,
+        bool processedAtUtcOrSqlNow,
+        string? errorMessage,
+        string? pais,
+        string? correoDestino,
+        string? correoEnvia,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = @"
+INSERT INTO dbo.BitacoraCorreosEnviados
+    (NumPedido, FechaRegistro, FechaProcesado, MensajeError, Pais, CorreoDestino, CorreoEnvia)
+VALUES
+    (@NumPedido, @FechaRegistro, CASE WHEN @SetFechaProcesado = 1 THEN GETDATE() ELSE NULL END, @MensajeError, @Pais, @CorreoDestino, @CorreoEnvia);";
+            AddParam(cmd, "@NumPedido", numPedido);
+            AddParam(cmd, "@FechaRegistro", fechaRegistro);
+            AddParam(cmd, "@SetFechaProcesado", processedAtUtcOrSqlNow ? 1 : 0);
+            AddParam(cmd, "@MensajeError", TruncateNullable(errorMessage, 500));
+            AddParam(cmd, "@Pais", TruncateNullable(pais, 50));
+            AddParam(cmd, "@CorreoDestino", TruncateNullable(correoDestino, 500));
+            AddParam(cmd, "@CorreoEnvia", TruncateNullable(correoEnvia, 500));
+            await cmd.ExecuteNonQueryAsync(cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "No se pudo registrar bitácora en dbo.BitacoraCorreosEnviados para NumPedido={NumPedido}.", numPedido);
+        }
+    }
+
+    public static string BuildPendingSelectQuery(int? minimumPendingId, DateTime? minimumFechaRegistro)
+    {
+        var sb = new StringBuilder(@"
+SELECT TOP (@BatchSize) Id, NumPedido, RTRIM(ISNULL(Pais, N'')) AS Pais, ISNULL(FechaRegistro, GETDATE()) AS FechaRegistro
+FROM dbo.CorreosPendientes WITH (READPAST)
+WHERE Procesado = 0");
+
+        if (minimumPendingId is > 0)
+        {
+            sb.Append("\n  AND Id > @MinimumPendingId");
+        }
+
+        if (minimumFechaRegistro.HasValue)
+        {
+            sb.Append("\n  AND FechaRegistro >= @MinimumFechaRegistro");
+        }
+
+        sb.Append("\nORDER BY Id ASC;");
+        return sb.ToString();
+    }
+
+    private static string? TruncateNullable(string? value, int maxLength)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var trimmed = value.Trim();
+        return trimmed.Length <= maxLength ? trimmed : trimmed[..maxLength];
     }
 
     private static void AddParam(System.Data.Common.DbCommand cmd, string name, object? value)

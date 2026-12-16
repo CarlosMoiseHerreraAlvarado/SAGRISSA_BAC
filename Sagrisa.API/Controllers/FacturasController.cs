@@ -61,9 +61,21 @@ public sealed class FacturasController(
         var enriched = await facturaRepository.ObtenerDetalleEnriquecidoAsync(factura, cancellationToken);
 
         object[] items;
-        if (pedido is not null && pedido.Detalles.Any())
+        if (enriched?.Dte is { Items.Count: > 0 } dteWithItems && (pedido is null || !pedido.Detalles.Any()))
         {
-            items = pedido.Detalles.Select(x => (object)new { name = x.NomProducto, quantity = x.Cantidad, price = x.PrecioUnitario }).ToArray();
+            items = dteWithItems.Items.Select(x => (object)new
+            {
+                code = x.Code,
+                name = x.Name,
+                quantity = x.Quantity,
+                price = x.Price,
+                nonSubject = x.NonSubject,
+                exempt = x.Exempt
+            }).ToArray();
+        }
+        else if (pedido is not null && pedido.Detalles.Any())
+        {
+            items = pedido.Detalles.Select(x => (object)new { code = x.CodProducto, name = x.NomProducto, quantity = x.Cantidad, price = x.PrecioUnitario }).ToArray();
         }
         else if (enriched is not null && enriched.Items.Count > 0)
         {
@@ -108,6 +120,7 @@ public sealed class FacturasController(
             })
             .ToArray();
 
+        var dteInfo = enriched?.Dte;
         var data = new
         {
             id = factura.Id,
@@ -121,13 +134,51 @@ public sealed class FacturasController(
             daysOverdue = enriched?.DiasVencido ?? 0,
             creditTerm = enriched?.TerminoCredito ?? cliente?.TPago ?? string.Empty,
             warehouse = enriched?.Bodega ?? string.Empty,
+            sellerCode = pedido?.CodVendedor ?? cliente?.Vendedor ?? string.Empty,
             lastPayment = enriched?.UltimoPago ?? 0m,
             lastPaymentDate = enriched?.FechaUltimoPago ?? string.Empty,
             daysToPay = enriched?.PromedioDiasPago ?? 0,
-            customer = new { name = customerName, id = factura.CodCliente },
+            customer = new
+            {
+                name = customerName,
+                id = factura.CodCliente,
+                nit = dteInfo?.CustomerNit,
+                nrc = dteInfo?.CustomerNrc,
+                giro = dteInfo?.CustomerGiro,
+                email = dteInfo?.CustomerEmail ?? cliente?.Correo,
+                phone = dteInfo?.CustomerPhone,
+                address = dteInfo?.CustomerAddress ?? deliveryAddress
+            },
             items,
             payments,
-            delivery = new { address = deliveryAddress, notes = deliveryNotes }
+            delivery = new { address = deliveryAddress, notes = deliveryNotes },
+            dte = dteInfo is null ? null : new
+            {
+                documentTypeLabel = dteInfo.DocumentTypeLabel,
+                generationCode = dteInfo.GenerationCode,
+                controlNumber = dteInfo.ControlNumber,
+                receptionSeal = dteInfo.ReceptionSeal,
+                transmissionDate = dteInfo.TransmissionDate,
+                billingModel = dteInfo.BillingModel,
+                transmissionType = dteInfo.TransmissionType,
+                issuerName = dteInfo.IssuerName,
+                issuerActivity = dteInfo.IssuerActivity,
+                issuerAddress = dteInfo.IssuerAddress,
+                issuerPhones = dteInfo.IssuerPhones,
+                issuerNit = dteInfo.IssuerNit,
+                issuerNrc = dteInfo.IssuerNrc
+            },
+            taxSummary = dteInfo?.TaxSummary is null ? null : new
+            {
+                affectedSum = dteInfo.TaxSummary.AffectedSum,
+                iva13 = dteInfo.TaxSummary.Iva13,
+                ivaRetained = dteInfo.TaxSummary.IvaRetained,
+                ivaPerceived = dteInfo.TaxSummary.IvaPerceived,
+                exemptSales = dteInfo.TaxSummary.ExemptSales,
+                nonSubjectSales = dteInfo.TaxSummary.NonSubjectSales,
+                discount = dteInfo.TaxSummary.Discount,
+                totalInWords = dteInfo.TaxSummary.TotalInWords
+            }
         };
         return Ok(new { success = true, message = "Factura obtenida.", data });
     }

@@ -41,7 +41,9 @@ public sealed record CalenReciboCommand(
     string? ComprobanteRutaPrincipal,
     string? FirmaDataUrlPrincipal,
     IReadOnlyList<CalenFacturaLineaCommand> Lineas,
-    IReadOnlyList<CalenEvidenciaCommand> Evidencias);
+    IReadOnlyList<CalenEvidenciaCommand> Evidencias,
+    string? Pais = null,
+    string? CorreoDestinoNotificacion = null);
 
 public sealed record CalenReciboResult(
     string Correlativo,

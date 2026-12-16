@@ -257,6 +257,29 @@ public sealed class SqlServerCobroRepository(
         return null;
     }
 
+    public async Task<IReadOnlyList<Cobro>> ObtenerPorCorrelativoAsync(string correlativo, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(correlativo))
+            return [];
+
+        var normalized = correlativo.Trim();
+        if (!db.Database.IsSqlServer())
+        {
+            return await db.Cobros.AsNoTracking()
+                .Where(x => x.Referencia != null && x.Referencia.StartsWith(normalized))
+                .OrderBy(x => x.NumFactura)
+                .ToListAsync(cancellationToken);
+        }
+
+        var conn = await OpenConnectionAsync(cancellationToken);
+        var hasActive = await CanSelectAsync(conn, "dbo.CalenReportCobros", cancellationToken);
+        var hasHistory = await CanSelectAsync(conn, "dbo.CalenReportCobrosHistorico", cancellationToken);
+        if (!hasActive && !hasHistory)
+            return [];
+
+        return await LoadNativeCobrosAsync(conn, hasActive, hasHistory, null, null, null, normalized, null, null, cancellationToken);
+    }
+
     public async Task<IReadOnlyDictionary<string, decimal>> ObtenerAbonosEnTransitoPorClienteAsync(string codCliente, CancellationToken cancellationToken = default)
     {
         var result = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
@@ -485,6 +508,7 @@ GROUP BY LTRIM(RTRIM(ISNULL(f.Factura, '')));";
                 await ValidarSaldosDisponiblesSqlServerAsync(conn, dbTx, command, hasCobros, hasFacturas, hasHistorico, cancellationToken);
                 var correlativo = await ObtenerYReservarCorrelativoCobroSqlServerAsync(conn, dbTx, cancellationToken);
                 await InsertarTablasCalenSqlServerAsync(conn, dbTx, correlativo, command, cancellationToken);
+                await InsertEmailIntentionSqlServerAsync(conn, dbTx, correlativo, command.Pais, command.CorreoDestinoNotificacion, cancellationToken);
                 await transaction.CommitAsync(cancellationToken);
 
                 var created = BuildCobrosFromCommand(command, correlativo, DateTime.UtcNow);
@@ -744,7 +768,79 @@ SELECT @cobroRows;";
         AddParam(cmd, "@Corr", corr.Trim());
         var result = await cmd.ExecuteScalarAsync(cancellationToken);
         var rows = result is null || result == DBNull.Value ? 0 : Convert.ToInt32(result);
+        if (rows > 0 && status == PaymentStatus.Rejected && TryParseCorrelativoNumPedido(corr.Trim(), out var rejectedNumPedido))
+        {
+            await using var closeCmd = conn.CreateCommand();
+            closeCmd.CommandText = @"
+IF OBJECT_ID('dbo.BitacoraCorreosEnviadosCobros', 'U') IS NOT NULL
+   AND HAS_PERMS_BY_NAME('dbo.BitacoraCorreosEnviadosCobros', 'OBJECT', 'UPDATE') = 1
+BEGIN
+    UPDATE dbo.BitacoraCorreosEnviadosCobros
+    SET MensajeError = N'Cobro rechazado', FechaProcesado = GETDATE()
+    WHERE NumPedido = @NumPedido AND FechaProcesado IS NULL AND MensajeError IS NULL;
+END";
+            var pNum = closeCmd.CreateParameter();
+            pNum.ParameterName = "@NumPedido";
+            pNum.DbType = DbType.Decimal;
+            pNum.Value = rejectedNumPedido;
+            closeCmd.Parameters.Add(pNum);
+            await closeCmd.ExecuteNonQueryAsync(cancellationToken);
+        }
         return rows > 0;
+    }
+
+    private static async Task InsertEmailIntentionSqlServerAsync(
+        System.Data.Common.DbConnection conn,
+        System.Data.Common.DbTransaction dbTx,
+        string correlativo,
+        string? pais,
+        string? correoDestino,
+        CancellationToken cancellationToken)
+    {
+        if (!TryParseCorrelativoNumPedido(correlativo, out var numPedido))
+            return;
+
+        var country = string.IsNullOrWhiteSpace(pais) ? null : pais.Trim();
+        if (string.IsNullOrWhiteSpace(country))
+            return;
+
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = dbTx;
+        cmd.CommandText = @"
+IF OBJECT_ID('dbo.BitacoraCorreosEnviadosCobros', 'U') IS NOT NULL
+   AND HAS_PERMS_BY_NAME('dbo.BitacoraCorreosEnviadosCobros', 'OBJECT', 'INSERT') = 1
+   AND NOT EXISTS (
+       SELECT 1
+       FROM dbo.BitacoraCorreosEnviadosCobros WITH (UPDLOCK, HOLDLOCK)
+       WHERE NumPedido = @NumPedido
+   )
+BEGIN
+    INSERT INTO dbo.BitacoraCorreosEnviadosCobros
+        (NumPedido, FechaRegistro, FechaProcesado, MensajeError, Pais, CorreoDestino, CorreoEnvia)
+    VALUES
+        (@NumPedido, GETDATE(), NULL, NULL, @Pais, @CorreoDestino, @CorreoEnvia);
+END";
+        var pNum = cmd.CreateParameter();
+        pNum.ParameterName = "@NumPedido";
+        pNum.DbType = DbType.Decimal;
+        pNum.Value = numPedido;
+        cmd.Parameters.Add(pNum);
+        AddParam(cmd, "@Pais", country);
+        AddParam(cmd, "@CorreoDestino", string.IsNullOrWhiteSpace(correoDestino) ? null : TruncateOrNull(correoDestino, 250));
+        AddParam(cmd, "@CorreoEnvia", "iabot@sagrisa.com");
+        await cmd.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static bool TryParseCorrelativoNumPedido(string correlativo, out decimal numPedido)
+    {
+        numPedido = 0;
+        var trimmed = (correlativo ?? string.Empty).Trim();
+        var digits = trimmed.StartsWith("CI", StringComparison.OrdinalIgnoreCase)
+            ? trimmed[2..]
+            : trimmed;
+        return digits.Length is >= 1 and <= 18
+            && digits.All(char.IsDigit)
+            && decimal.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out numPedido);
     }
 
     private static List<Cobro> BuildCobrosFromCommand(CalenReciboCommand command, string correlativo, DateTime now)

@@ -1,6 +1,7 @@
 ﻿using System.Data;
 using System.Data.Common;
 using System.Globalization;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Sagrisa.Application.DTOs.Facturas;
@@ -298,13 +299,18 @@ WHERE RTRIM(LTRIM(CodCliente)) = @cli
         // 4. Transacciones / abonos registrados sobre esta factura (CalenReportCobros + Historico)
         var pagos = await LoadInvoiceTransactionsAsync(conn, docTrim, cliTrim, cancellationToken);
 
+        // 5. Metadata oficial DTE El Salvador (FAC_PObtenerEstatusDTE_PRUEBA, opcional y seguro)
+        var dteInfo = await LoadDteInfoAsync(conn, docTrim, cliTrim, cancellationToken);
+
         var fechaContable = !string.IsNullOrWhiteSpace(pedidoInfo.FechaPedido)
             ? pedidoInfo.FechaPedido
             : factura.FechaEmision.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
         var sumaLineas = decimal.Round(items.Sum(i => i.PrecioTotal), 2, MidpointRounding.AwayFromZero);
         var totalOriginal = factura.TotalFactura;
-        if (pedidoInfo.TotalPedido > totalOriginal && pagos.Count > 0)
+        if (dteInfo?.TaxSummary is { } tax && tax.AffectedSum + tax.Iva13 > totalOriginal)
+            totalOriginal = decimal.Round(tax.AffectedSum + tax.Iva13, 2, MidpointRounding.AwayFromZero);
+        else if (pedidoInfo.TotalPedido > totalOriginal && pagos.Count > 0)
             totalOriginal = decimal.Round(pedidoInfo.TotalPedido, 2, MidpointRounding.AwayFromZero);
         else if (sumaLineas > totalOriginal && pagos.Count > 0)
             totalOriginal = sumaLineas;
@@ -322,7 +328,8 @@ WHERE RTRIM(LTRIM(CodCliente)) = @cli
             PromedioDiasPago: promedioDiasPago,
             TotalOriginal: totalOriginal,
             Items: items,
-            Pagos: pagos);
+            Pagos: pagos,
+            Dte: dteInfo);
     }
 
     private async Task<((string NumPedido, string FechaPedido, decimal TotalPedido, string IdDireccion, string Observacion, string Bodega) Info, List<FacturaItemDto> Items)> LoadLinkedOrderDetailsAsync(
@@ -832,4 +839,236 @@ WHERE f.FAC IS NOT NULL AND RTRIM(LTRIM(f.FAC)) <> ''
         string objectName,
         CancellationToken cancellationToken)
         => SqlObjectMetadataCache.CanSelectAsync(conn, objectName, cancellationToken);
+
+    private async Task<FacturaDteEnriquecidoDto?> LoadDteInfoAsync(
+        DbConnection conn,
+        string numFactura,
+        string codCliente,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(numFactura) || codCliente.StartsWith("GT", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        try
+        {
+            await using var checkCmd = conn.CreateCommand();
+            checkCmd.CommandText = "SELECT CASE WHEN OBJECT_ID(N'dbo.FAC_PObtenerEstatusDTE_PRUEBA', N'P') IS NOT NULL THEN 1 ELSE 0 END;";
+            var exists = await checkCmd.ExecuteScalarAsync(cancellationToken);
+            if (exists is null || exists == DBNull.Value || Convert.ToInt32(exists, CultureInfo.InvariantCulture) != 1)
+                return null;
+
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "EXEC dbo.FAC_PObtenerEstatusDTE_PRUEBA @FechaDesde = @FechaDesde, @FechaHasta = @FechaHasta, @TextoBusqueda = @TextoBusqueda, @Pagina = 1, @TamanoPagina = 5, @Pais = 'sv';";
+            AddParam(cmd, "@FechaDesde", new DateTime(2020, 1, 1));
+            AddParam(cmd, "@FechaHasta", DateTime.UtcNow.Date.AddDays(1));
+            AddParam(cmd, "@TextoBusqueda", numFactura);
+
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+            string? docType = null, codeGen = null, seal = null, controlNum = null, fechaTxt = null, jsonSinFirmar = null, jsonResp = null;
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var rowDoc = GetColString(reader, "NumeroDocumento");
+                if (!string.Equals(rowDoc, numFactura, StringComparison.OrdinalIgnoreCase) && docType is not null)
+                    continue;
+
+                docType = GetColString(reader, "Tipo");
+                codeGen = GetColString(reader, "CodigoGeneracion");
+                seal = GetColString(reader, "Sello");
+                controlNum = GetColString(reader, "DTE");
+                fechaTxt = GetColString(reader, "Fecha");
+                jsonSinFirmar = GetColString(reader, "JsonSinFirmar");
+                jsonResp = GetColString(reader, "JsonRespuesta");
+
+                if (string.Equals(rowDoc, numFactura, StringComparison.OrdinalIgnoreCase))
+                    break;
+            }
+
+            if (string.IsNullOrWhiteSpace(codeGen) && string.IsNullOrWhiteSpace(controlNum) && string.IsNullOrWhiteSpace(jsonSinFirmar))
+                return null;
+
+            return ParseDtePayload(docType, codeGen, controlNum, seal, fechaTxt, jsonSinFirmar, jsonResp);
+        }
+        catch (DbException ex)
+        {
+            logger?.LogWarning(ex, "No pudo consultarse FAC_PObtenerEstatusDTE_PRUEBA para {NumFactura}; se continúa sin metadata DTE.", numFactura);
+            return null;
+        }
+    }
+
+    private static string? GetColString(DbDataReader reader, string columnName)
+    {
+        for (var i = 0; i < reader.FieldCount; i++)
+        {
+            if (string.Equals(reader.GetName(i), columnName, StringComparison.OrdinalIgnoreCase))
+            {
+                return reader.IsDBNull(i) ? null : Convert.ToString(reader.GetValue(i), CultureInfo.InvariantCulture)?.Trim();
+            }
+        }
+        return null;
+    }
+
+    private static FacturaDteEnriquecidoDto ParseDtePayload(
+        string? docType,
+        string? codeGen,
+        string? controlNum,
+        string? seal,
+        string? fechaTxt,
+        string? jsonSinFirmar,
+        string? jsonResp)
+    {
+        string? transmissionDate = fechaTxt;
+        if (!string.IsNullOrWhiteSpace(jsonResp))
+        {
+            try
+            {
+                using var respDoc = JsonDocument.Parse(jsonResp);
+                var fh = GetJsonString(respDoc.RootElement, "fhProcesamiento");
+                if (!string.IsNullOrWhiteSpace(fh))
+                    transmissionDate = fh;
+                if (string.IsNullOrWhiteSpace(seal))
+                    seal = GetJsonString(respDoc.RootElement, "selloRecibido");
+                if (string.IsNullOrWhiteSpace(codeGen))
+                    codeGen = GetJsonString(respDoc.RootElement, "codigoGeneracion");
+            }
+            catch (JsonException) { }
+        }
+
+        string? billingModel = null, transmissionType = null;
+        string? issuerName = null, issuerActivity = null, issuerAddress = null, issuerPhones = null, issuerNit = null, issuerNrc = null;
+        string? custNit = null, custNrc = null, custGiro = null, custEmail = null, custPhone = null, custAddress = null;
+        FacturaDteTaxSummaryDto? taxSummary = null;
+        var items = new List<FacturaDteItemDto>();
+
+        if (!string.IsNullOrWhiteSpace(jsonSinFirmar))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(jsonSinFirmar);
+                var root = doc.RootElement;
+
+                if (root.TryGetProperty("identificacion", out var ident))
+                {
+                    if (string.IsNullOrWhiteSpace(codeGen)) codeGen = GetJsonString(ident, "codigoGeneracion");
+                    if (string.IsNullOrWhiteSpace(controlNum)) controlNum = GetJsonString(ident, "numeroControl");
+                    var modelo = GetJsonInt(ident, "tipoModelo");
+                    billingModel = modelo == 2 ? "Diferido" : modelo == 1 ? "Previo" : null;
+                    var oper = GetJsonInt(ident, "tipoOperacion");
+                    transmissionType = oper == 2 ? "Contingencia" : oper == 1 ? "Normal" : null;
+                }
+
+                if (root.TryGetProperty("emisor", out var emisor))
+                {
+                    issuerName = GetJsonString(emisor, "nombre");
+                    issuerActivity = GetJsonString(emisor, "descActividad");
+                    issuerNit = GetJsonString(emisor, "nit");
+                    issuerNrc = GetJsonString(emisor, "nrc");
+                    var tel = GetJsonString(emisor, "telefono");
+                    var mail = GetJsonString(emisor, "correo");
+                    if (!string.IsNullOrWhiteSpace(tel) || !string.IsNullOrWhiteSpace(mail))
+                        issuerPhones = string.Join(" · ", new[] { tel, mail }.Where(s => !string.IsNullOrWhiteSpace(s)));
+                    if (emisor.TryGetProperty("direccion", out var ed))
+                        issuerAddress = GetJsonString(ed, "complemento");
+                }
+
+                if (root.TryGetProperty("receptor", out var rec))
+                {
+                    custNit = GetJsonString(rec, "nit") ?? GetJsonString(rec, "numDocumento");
+                    custNrc = GetJsonString(rec, "nrc");
+                    custGiro = GetJsonString(rec, "descActividad");
+                    custEmail = GetJsonString(rec, "correo");
+                    custPhone = GetJsonString(rec, "telefono");
+                    if (rec.TryGetProperty("direccion", out var rd))
+                        custAddress = GetJsonString(rd, "complemento");
+                }
+
+                if (root.TryGetProperty("cuerpoDocumento", out var cuerpo) && cuerpo.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in cuerpo.EnumerateArray())
+                    {
+                        var desc = GetJsonString(el, "descripcion") ?? string.Empty;
+                        if (string.IsNullOrWhiteSpace(desc)) continue;
+                        items.Add(new FacturaDteItemDto(
+                            Code: GetJsonString(el, "codigo"),
+                            Name: desc,
+                            Quantity: GetJsonDecimal(el, "cantidad"),
+                            Price: GetJsonDecimal(el, "precioUni"),
+                            NonSubject: GetJsonDecimal(el, "ventaNoSuj"),
+                            Exempt: GetJsonDecimal(el, "ventaExenta")));
+                    }
+                }
+
+                if (root.TryGetProperty("resumen", out var res))
+                {
+                    var affected = GetJsonDecimal(res, "totalGravada");
+                    var iva = 0m;
+                    if (res.TryGetProperty("tributos", out var tribs) && tribs.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var t in tribs.EnumerateArray())
+                        {
+                            var cod = GetJsonString(t, "codigo");
+                            if (cod == "20" || iva == 0m)
+                                iva += GetJsonDecimal(t, "valor");
+                        }
+                    }
+                    if (iva == 0m)
+                        iva = GetJsonDecimal(res, "totalIva");
+
+                    taxSummary = new FacturaDteTaxSummaryDto(
+                        AffectedSum: affected,
+                        Iva13: iva,
+                        IvaRetained: GetJsonDecimal(res, "ivaRete1"),
+                        IvaPerceived: GetJsonDecimal(res, "ivaPerci1"),
+                        ExemptSales: GetJsonDecimal(res, "totalExenta"),
+                        NonSubjectSales: GetJsonDecimal(res, "totalNoSuj"),
+                        Discount: GetJsonDecimal(res, "totalDescu"),
+                        TotalInWords: GetJsonString(res, "totalLetras"));
+                }
+            }
+            catch (JsonException) { }
+        }
+
+        return new FacturaDteEnriquecidoDto(
+            DocumentTypeLabel: string.IsNullOrWhiteSpace(docType) ? null : docType,
+            GenerationCode: string.IsNullOrWhiteSpace(codeGen) ? null : codeGen,
+            ControlNumber: string.IsNullOrWhiteSpace(controlNum) ? null : controlNum,
+            ReceptionSeal: string.IsNullOrWhiteSpace(seal) ? null : seal,
+            TransmissionDate: string.IsNullOrWhiteSpace(transmissionDate) ? null : transmissionDate,
+            BillingModel: billingModel,
+            TransmissionType: transmissionType,
+            IssuerName: issuerName,
+            IssuerActivity: issuerActivity,
+            IssuerAddress: issuerAddress,
+            IssuerPhones: issuerPhones,
+            IssuerNit: issuerNit,
+            IssuerNrc: issuerNrc,
+            CustomerNit: custNit,
+            CustomerNrc: custNrc,
+            CustomerGiro: custGiro,
+            CustomerEmail: custEmail,
+            CustomerPhone: custPhone,
+            CustomerAddress: custAddress,
+            TaxSummary: taxSummary,
+            Items: items);
+    }
+
+    private static string? GetJsonString(JsonElement el, string prop)
+        => el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var val) && val.ValueKind == JsonValueKind.String
+            ? val.GetString()?.Trim()
+            : null;
+
+    private static int? GetJsonInt(JsonElement el, string prop)
+    {
+        if (el.ValueKind != JsonValueKind.Object || !el.TryGetProperty(prop, out var val)) return null;
+        if (val.ValueKind == JsonValueKind.Number && val.TryGetInt32(out var n)) return n;
+        if (val.ValueKind == JsonValueKind.String && int.TryParse(val.GetString(), out var s)) return s;
+        return null;
+    }
+
+    private static decimal GetJsonDecimal(JsonElement el, string prop)
+    {
+        if (el.ValueKind != JsonValueKind.Object || !el.TryGetProperty(prop, out var val)) return 0m;
+        if (val.ValueKind == JsonValueKind.Number && val.TryGetDecimal(out var d)) return d;
+        if (val.ValueKind == JsonValueKind.String && decimal.TryParse(val.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out var s)) return s;
+        return 0m;
+    }
 }

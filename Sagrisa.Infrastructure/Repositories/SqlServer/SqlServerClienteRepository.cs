@@ -106,6 +106,57 @@ public sealed class SqlServerClienteRepository(
         return await source.FirstOrDefaultAsync(x => x.CodCliente == code, cancellationToken);
     }
 
+    public Task<Cliente?> ObtenerPorCodigoGuatemalaAsync(string codigo, CancellationToken cancellationToken = default)
+        => ObtenerPorCodigoDeTablaPaisAsync(codigo, "dbo.ClientesGT", cancellationToken);
+
+    public Task<Cliente?> ObtenerPorCodigoElSalvadorAsync(string codigo, CancellationToken cancellationToken = default)
+        => ObtenerPorCodigoDeTablaPaisAsync(codigo, "dbo.ClientesSV", cancellationToken);
+
+    private async Task<Cliente?> ObtenerPorCodigoDeTablaPaisAsync(string codigo, string tabla, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(codigo))
+            return null;
+
+        var code = codigo.Trim();
+        if (!db.Database.IsSqlServer())
+            return await ObtenerPorCodigoAsync(code, cancellationToken);
+
+        var conn = db.Database.GetDbConnection();
+        if (conn.State != ConnectionState.Open)
+            await conn.OpenAsync(cancellationToken);
+
+        if (!await SqlObjectMetadataCache.CanSelectAsync(conn, tabla, cancellationToken))
+            return await ObtenerPorCodigoAsync(code, cancellationToken);
+
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = $@"
+SELECT TOP (1)
+    RTRIM(LTRIM(c.CodCliente)),
+    RTRIM(LTRIM(ISNULL(c.NomCliente, N''))),
+    RTRIM(LTRIM(ISNULL(c.Correo, ''))),
+    RTRIM(LTRIM(ISNULL(c.Vendedor, '')))
+FROM {tabla} c
+WHERE RTRIM(LTRIM(c.CodCliente)) = @CodCliente
+  AND ISNULL(c.INACTIVE, 0) <> 1
+  AND ISNULL(c.HOLD, 0) <> 1;";
+        var p = cmd.CreateParameter();
+        p.ParameterName = "@CodCliente";
+        p.Value = code;
+        cmd.Parameters.Add(p);
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+            return null;
+
+        return new Cliente
+        {
+            CodCliente = reader.GetString(0),
+            NomCliente = reader.GetString(1),
+            Correo = string.IsNullOrWhiteSpace(reader.GetString(2)) ? null : reader.GetString(2),
+            Vendedor = reader.GetString(3)
+        };
+    }
+
     public async Task<IReadOnlyCollection<Cliente>> ObtenerPorVendedorAsync(string codVendedor, CancellationToken cancellationToken = default)
     {
         var vend = codVendedor.Trim();

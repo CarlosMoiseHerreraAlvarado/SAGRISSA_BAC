@@ -84,6 +84,21 @@ namespace Sagrisa.Infrastructure.Repositories
             }
         }
 
+        public Task<IReadOnlyList<Cobro>> ObtenerPorCorrelativoAsync(string correlativo, CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(correlativo))
+                return Task.FromResult<IReadOnlyList<Cobro>>([]);
+            var norm = correlativo.Trim();
+            lock (_sync)
+            {
+                var matches = _cobros
+                    .Where(x => x.Referencia != null && x.Referencia.StartsWith(norm, StringComparison.OrdinalIgnoreCase))
+                    .OrderBy(x => x.NumFactura)
+                    .ToList();
+                return Task.FromResult<IReadOnlyList<Cobro>>(matches);
+            }
+        }
+
         public Task<CalenReciboResult?> ObtenerReciboRegistradoAsync(Guid idempotencyId, CancellationToken cancellationToken = default)
         {
             lock (_sync)

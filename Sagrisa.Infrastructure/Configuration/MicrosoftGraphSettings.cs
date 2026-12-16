@@ -16,12 +16,15 @@ public sealed class MicrosoftGraphSettings
 
     public string GraphBaseUrl { get; set; } = "https://graph.microsoft.com";
 
-    public string[] EnabledCountries { get; set; } = ["GUATEMALA"];
+    public string[] EnabledCountries { get; set; } = ["GUATEMALA", "EL SALVADOR"];
 
     public string[] BccRecipients { get; set; } = [];
 
     public int PollIntervalSeconds { get; set; } = 30;
     public int BatchSize { get; set; } = 25;
+
+    public int? MinimumPendingId { get; set; }
+    public DateTime? MinimumFechaRegistro { get; set; }
 
     public bool HasCredentials =>
         !string.IsNullOrWhiteSpace(TenantId) &&
